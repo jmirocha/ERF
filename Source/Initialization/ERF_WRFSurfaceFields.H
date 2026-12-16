@@ -46,7 +46,7 @@
 class WRFSurfaceFields
 {
 public:
-    /** The variables, in the order they are requested from the file. */
+    /** The optional variables, in catalog order. A caller may request only a subset. */
     enum class Field : int {
         LAI = 0,   ///< leaf area index [m2/m2]
         VEGFRA,    ///< vegetation fraction [percent]
@@ -54,9 +54,11 @@ public:
         ZNT,       ///< roughness length [m]; in wrfout files, not in a real.exe wrfinput
         ALBEDO,    ///< surface albedo [1]; in wrfout files, not in a real.exe wrfinput
         ALBBCK,    ///< background (snow-free) albedo [1]; what a real.exe wrfinput holds
+        EMISS,     ///< surface longwave emissivity [1]; in wrfout files, not in a real.exe wrfinput
         SEAICE,    ///< sea ice flag [1]
         SNOW,      ///< snow water equivalent [kg/m2]
         SNOWH,     ///< snow depth [m]
+        BuildingHeights, ///< building height above ground [m]
         TSLB,      ///< soil temperature, one component per soil layer, top layer first [K]
         SMOIS,     ///< soil moisture, one component per soil layer, top layer first [m3/m3]
         ZS,        ///< depth of the center of each soil layer, one column for the level [m]

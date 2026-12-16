@@ -160,10 +160,25 @@ function(build_erf_lib erf_lib_name)
   endif()
 
   ########################### RRTMGP #################################
+  # RRTMGP radiation with its AMReX backend (erf.rrtmgp_backend = amrex), which uses
+  # neither Kokkos nor the RRTMGP library, only netCDF to read the lookup tables
+  if(ERF_ENABLE_NETCDF)
+    target_sources(${erf_lib_name} PRIVATE
+                   ${SRC_DIR}/Radiation/RRTMGP/ERF_Radiation.cpp
+                   ${SRC_DIR}/Radiation/RRTMGP/ERF_RRTMGP_Backend.cpp
+                   ${SRC_DIR}/Radiation/RRTMGP/ERF_RRTMGP_AMReXBackend.cpp
+                   ${SRC_DIR}/Radiation/RRTMGP/ERF_RRTMGP_AMReXLoad.cpp
+                  )
+    target_include_directories(${erf_lib_name} PUBLIC
+                               $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/Source/Radiation/RRTMGP>
+                              )
+  endif()
+
+  # Its Kokkos backend (erf.rrtmgp_backend = kokkos or both): the RRTMGP library
   if(ERF_ENABLE_RRTMGP)
     set(RRTMGP_ERF_SOURCES
         ${SRC_DIR}/Radiation/RRTMGP/ERF_RRTMGP_Interface.cpp
-        ${SRC_DIR}/Radiation/RRTMGP/ERF_Radiation.cpp
+        ${SRC_DIR}/Radiation/RRTMGP/ERF_RRTMGP_KokkosBackend.cpp
         ${PROJECT_SOURCE_DIR}/Submodules/RRTMGP/cpp/rrtmgp/mo_rrtmgp_util_reorder.cpp
         ${PROJECT_SOURCE_DIR}/Submodules/RRTMGP/cpp/rrtmgp/kernels/mo_gas_optics_kernels.cpp
         ${PROJECT_SOURCE_DIR}/Submodules/RRTMGP/cpp/rte/expand_and_transpose.cpp
@@ -179,9 +194,6 @@ function(build_erf_lib erf_lib_name)
     # RRTMGP is third-party code. Mark only its include directories as SYSTEM
     # so warnings from its headers do not leak into ordinary ERF translation
     # units that include ERF.H.
-    target_include_directories(${erf_lib_name} PUBLIC
-                               $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/Source/Radiation/RRTMGP>
-                              )
     target_include_directories(${erf_lib_name} SYSTEM PUBLIC
                                $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/Submodules/RRTMGP/cpp>
                                $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/Submodules/RRTMGP/cpp/rrtmgp>
@@ -460,12 +472,11 @@ function(build_erf_lib erf_lib_name)
                    ${PROJECT_SOURCE_DIR}/Exec/ERF_Prob.cpp)
   endif()
 
-  # Coupling source is present only on coupling branches.
-  # Build/link branches should compile without requiring this file.
-  if(EXISTS "${SRC_DIR}/Coupling/ERF_to_REMORA.cpp")
-    target_sources(${erf_lib_name} PRIVATE
-                   ${SRC_DIR}/Coupling/ERF_to_REMORA.cpp)
-  endif()
+  # The ERF side of the coupling to an ocean model, which a driver (COASTER) runs.
+  # Compiled in every build, as in GNU make: timeStep calls into it, and it does
+  # nothing unless a driver supplies coupled fields.
+  target_sources(${erf_lib_name} PRIVATE
+                 ${SRC_DIR}/Coupling/ERF_to_REMORA.cpp)
 
   target_sources(${erf_lib_name}
      PRIVATE
@@ -500,7 +511,7 @@ function(build_erf_lib erf_lib_name)
        ${SRC_DIR}/BoundaryConditions/ERF_PhysBCFunct.cpp
        ${SRC_DIR}/BoundaryConditions/ERF_BoundaryConditionsInflowProfile.cpp
        ${SRC_DIR}/BoundaryConditions/ERF_InflowProfile.cpp
-       ${SRC_DIR}/Coupling/ERF_ReadWaves.cpp
+       ${SRC_DIR}/Coupling/ERF_WaveCoupling.cpp
        ${SRC_DIR}/Diffusion/ERF_DiffusionSrcForMom.cpp
        ${SRC_DIR}/Diffusion/ERF_DiffusionSrcForMom_EB.cpp
        ${SRC_DIR}/Diffusion/ERF_DiffusionSrcForState_N.cpp
@@ -529,11 +540,13 @@ function(build_erf_lib erf_lib_name)
        ${SRC_DIR}/Initialization/ERF_WRFSurfaceFields.cpp
        ${SRC_DIR}/Initialization/ERF_InitCustomPertState.cpp
        ${SRC_DIR}/Initialization/ERF_InitCustomTerrain.cpp
+       ${SRC_DIR}/Initialization/ERF_InitFromCustomBinary.cpp
        ${SRC_DIR}/Initialization/ERF_InitFromHSE.cpp
        ${SRC_DIR}/Initialization/ERF_InitFromInputSounding.cpp
        ${SRC_DIR}/Initialization/ERF_InitGeowind.cpp
        ${SRC_DIR}/Initialization/ERF_InitRayleigh.cpp
        ${SRC_DIR}/Initialization/ERF_RebuildBaseState.cpp
+       ${SRC_DIR}/Initialization/ERF_NestedBaseState.cpp
        ${SRC_DIR}/Initialization/ERF_InitSponge.cpp
        ${SRC_DIR}/Initialization/ERF_Init1D.cpp
        ${SRC_DIR}/Initialization/ERF_InitTurbPert.cpp
@@ -553,6 +566,7 @@ function(build_erf_lib erf_lib_name)
        ${SRC_DIR}/IO/ERF_Plotfile2DFill.cpp
        ${SRC_DIR}/IO/ERF_Plotfile2DMetadata.cpp
        ${SRC_DIR}/IO/ERF_Plotfile2DCloudOptics.cpp
+       ${SRC_DIR}/IO/ERF_Plotfile2DCloudyPBL.cpp
        ${SRC_DIR}/IO/ERF_Plotfile2DWaterPath.cpp
        ${SRC_DIR}/IO/ERF_Plotfile2DPrecip.cpp
        ${SRC_DIR}/IO/ERF_Plotfile2DSampledField.cpp
@@ -634,17 +648,23 @@ function(build_erf_lib erf_lib_name)
        ${SRC_DIR}/MaterialProperties/ERF_MaterialProperties.cpp
        ${SRC_DIR}/PBL/ERF_ComputeDiffusivityMYJ.cpp
        ${SRC_DIR}/PBL/ERF_ComputeDiffusivityMYNN25.cpp
-       ${SRC_DIR}/PBL/ERF_ComputeDiffusivityMYNNEDMF.cpp
+       ${SRC_DIR}/PBL/MYNNEDMF/ERF_MYNNEDMFCoupling.cpp
        ${SRC_DIR}/PBL/ERF_ComputeDiffusivityYSU.cpp
        ${SRC_DIR}/PBL/ERF_ComputeDiffusivityMRF.cpp
        ${SRC_DIR}/Radiation/ERF_TopographicShading.cpp
        ${SRC_DIR}/Radiation/TwoStream/ERF_RadiationDiagnostics.cpp
        ${SRC_DIR}/Radiation/TwoStream/ERF_TwoStreamRadiation.cpp
-       ${SRC_DIR}/Radiation/TwoStream/ERF_SEBTurbulentFlux.cpp
-       ${SRC_DIR}/Radiation/TwoStream/ERF_SEBSkinInit.cpp
-       ${SRC_DIR}/Radiation/TwoStream/ERF_ForceRestoreHydrologyState.cpp
-       ${SRC_DIR}/Radiation/TwoStream/ERF_ForceRestorePrecipRate.cpp
-       ${SRC_DIR}/Radiation/TwoStream/ERF_ForceRestoreSnowState.cpp
+       ${SRC_DIR}/LandSurfaceModel/ForceRestore/ERF_ForceRestoreLand.cpp
+       ${SRC_DIR}/LandSurfaceModel/ForceRestore/ERF_ForceRestoreRRTMGP.cpp
+       ${SRC_DIR}/LandSurfaceModel/ForceRestore/ERF_SEBTurbulentFlux.cpp
+       ${SRC_DIR}/LandSurfaceModel/ForceRestore/ERF_SEBSkinInit.cpp
+       ${SRC_DIR}/LandSurfaceModel/ForceRestore/ERF_SEBSoilInit.cpp
+       ${SRC_DIR}/LandSurfaceModel/ForceRestore/ERF_SEBSurfaceMaps.cpp
+       ${SRC_DIR}/LandSurfaceModel/ForceRestore/ERF_SEBTypeMaps.cpp
+       ${SRC_DIR}/LandSurfaceModel/ForceRestore/ERF_ForceRestoreHydrologyState.cpp
+       ${SRC_DIR}/LandSurfaceModel/ForceRestore/ERF_ForceRestorePrecipRate.cpp
+       ${SRC_DIR}/LandSurfaceModel/ForceRestore/ERF_ForceRestoreSnowState.cpp
+       ${SRC_DIR}/LandSurfaceModel/ForceRestore/ERF_ForceRestoreSoilIceState.cpp
        ${SRC_DIR}/Refinement/ERF_Tagging.cpp
        ${SRC_DIR}/Refinement/ERF_RefineBox.cpp
        ${SRC_DIR}/Refinement/ERF_RefineHurricane.cpp
@@ -675,17 +695,19 @@ function(build_erf_lib erf_lib_name)
        ${SRC_DIR}/TimeIntegration/ERF_AdvanceRadiation.cpp
        ${SRC_DIR}/TimeIntegration/ERF_MakeFastCoeffs.cpp
        ${SRC_DIR}/TimeIntegration/ERF_MakeTauTerms.cpp
+       ${SRC_DIR}/TimeIntegration/ERF_ImplicitReflux.cpp
        ${SRC_DIR}/TimeIntegration/ERF_SlowRhsPre.cpp
        ${SRC_DIR}/TimeIntegration/ERF_SlowRhsPost.cpp
        ${SRC_DIR}/TimeIntegration/ERF_Substep_NS.cpp
        ${SRC_DIR}/TimeIntegration/ERF_CFFluxHistory.cpp
-       ${SRC_DIR}/TimeIntegration/ERF_MomentumReflux.cpp
+       ${SRC_DIR}/TimeIntegration/ERF_CFFineMomentum.cpp
        ${SRC_DIR}/TimeIntegration/ERF_Substep_T.cpp
        ${SRC_DIR}/TimeIntegration/ERF_Substep_MT.cpp
        ${SRC_DIR}/Utils/ERF_AverageDown.cpp
        ${SRC_DIR}/Utils/ERF_ChopGrids.cpp
        ${SRC_DIR}/Utils/ERF_ColumnBands.cpp
        ${SRC_DIR}/Utils/ERF_LatLonMap.cpp
+       ${SRC_DIR}/Utils/ERF_SurfacePressure.cpp
        ${SRC_DIR}/Utils/ERF_TerrainSurfaceSlab.cpp
        ${SRC_DIR}/Utils/ERF_TerrainFileChecks.cpp
        ${SRC_DIR}/Utils/ERF_ConvertForProjection.cpp
@@ -778,6 +800,7 @@ function(build_erf_lib erf_lib_name)
   target_include_directories(${erf_lib_name} PUBLIC $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/Source/IO>)
   target_include_directories(${erf_lib_name} PUBLIC $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/Source/LinearSolvers>)
   target_include_directories(${erf_lib_name} PUBLIC $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/Source/PBL>)
+  target_include_directories(${erf_lib_name} PUBLIC $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/Source/PBL/MYNNEDMF>)
   target_include_directories(${erf_lib_name} PUBLIC $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/Source/Refinement>)
   target_include_directories(${erf_lib_name} PUBLIC $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/Source/Radiation/TwoStream>)
   target_include_directories(${erf_lib_name} PUBLIC $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/Source/SourceTerms>)
@@ -808,6 +831,7 @@ function(build_erf_lib erf_lib_name)
   target_include_directories(${erf_lib_name} PUBLIC $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/Source/LandSurfaceModel>)
   target_include_directories(${erf_lib_name} PUBLIC $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/Source/LandSurfaceModel/Null>)
   target_include_directories(${erf_lib_name} PUBLIC $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/Source/LandSurfaceModel/SLM>)
+  target_include_directories(${erf_lib_name} PUBLIC $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/Source/LandSurfaceModel/ForceRestore>)
   target_include_directories(${erf_lib_name} PUBLIC $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/Source/UrbanModel>)
   target_include_directories(${erf_lib_name} PUBLIC $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/Source/UrbanModel/Null>)
   target_include_directories(${erf_lib_name} PUBLIC $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/Source/Radiation>)

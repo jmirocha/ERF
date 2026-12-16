@@ -144,15 +144,16 @@ Parameter tables and external forcing
 | **slm.soil_dataset**             | soil dataset within the parameter file                   | ``stas``,            | ``stas``         |
 |                                  |                                                          | ``stas_ruc``         |                  |
 +----------------------------------+----------------------------------------------------------+----------------------+------------------+
-| **slm.interpolate_lai**          | interpolate monthly LAI and SAI tables between months    | Boolean              | false            |
+| **slm.interpolate_lai**          | interpolate monthly LAI and SAI tables between months.   | Boolean              | false            |
+|                                  | MODIS land categories only; USGS aborts.                 |                      |                  |
 +----------------------------------+----------------------------------------------------------+----------------------+------------------+
-| **slm.lai**                      | monthly LAI table, one row per month and one column per  | Table of Reals;      | required when    |
-|                                  | land type; requires 12 rows                              | 12 rows              | interpolation    |
-|                                  |                                                          |                      | is on            |
+| **slm.lai**                      | monthly LAI table, one row per month and one column per  | Table of Reals;      | Noah-MP table    |
+|                                  | land type; overrides the parameter-file climatology      | 12 rows              | or required      |
+|                                  |                                                          |                      | without one      |
 +----------------------------------+----------------------------------------------------------+----------------------+------------------+
-| **slm.sai**                      | monthly SAI table, one row per month and one column per  | Table of Reals;      | required when    |
-|                                  | land type; must match the LAI table shape                | 12 rows              | interpolation    |
-|                                  |                                                          |                      | is on            |
+| **slm.sai**                      | monthly SAI table, one row per month and one column per  | Table of Reals;      | Noah-MP table    |
+|                                  | land type; must match LAI and overrides the file values  | 12 rows              | or required      |
+|                                  |                                                          |                      | without one      |
 +----------------------------------+----------------------------------------------------------+----------------------+------------------+
 | **slm.use_param_tbl**            | use WRF/Noah-style vegetation parameter table            | Boolean              | false            |
 +----------------------------------+----------------------------------------------------------+----------------------+------------------+
@@ -168,6 +169,10 @@ When ``use_parameter_file`` is false, SLM uses built-in typical MODIS/STAS
 values for canopy parameters and soil properties.
 When it is true, values from the parameter file are used directly.
 Initializing from WRFInput or Metgrid requires ``use_parameter_file = true``.
+With ``slm.interpolate_lai = true``, SLM uses the selected Noah-MP vegetation
+block's monthly LAI and SAI climatology by default.  Supplying both ``slm.lai``
+and ``slm.sai`` overrides that climatology; without a parameter file, both
+input tables are required.
 
 ``use_parameter_file`` and ``use_param_tbl`` are mutually exclusive.  When
 ``use_param_tbl`` is true, SLM reads the ``slm.vegparam`` table for
@@ -278,9 +283,21 @@ class whose hydraulic parameters they match (playa = clay, white sand = sand,
 lava = bedrock-like). SLM aborts if a land cell has a soil category outside
 [1, 19]. Water cells are not checked, since they often carry ISLTYP 14 or 0.
 
-WRF land categories are read as MODIS categories and must be in [0, 21].
-Categories 0, 17 (water) and 21 (``islake``, lake) are water cells. Every other
-category is kept as is; in particular urban (13) stays urban and is not remapped.
+WRF land categories are read as MODIS categories in [0, 21]. Categories 0, 17
+(water) and 21 (``islake``, lake) are water cells, and every other one in that
+range is kept as is; in particular urban (13) stays urban. WRF's urban local
+climate zones, ``LCZ_1`` to ``LCZ_11`` at categories 51--61 (from WPS with
+``use_wudapt_lcz = 1``, or from the W2W tool), are urban cells: SLM takes them as
+urban and built-up (13) and prints how many cells held one. Any other category,
+or one that is not a number, stops the run.
+
+All eleven zones become the one SLM urban surface. LCZ 1 (compact high-rise),
+LCZ 9 (sparsely built) and LCZ 10 (heavy industry) get the same canopy height,
+roughness, displacement height, albedo and impervious fraction (0.75), although
+WRF's ``URBPARM_LCZ.TBL`` gives them very different buildings and impervious
+fractions; SLM does not read ``FRC_URB2D`` either. Noah-MP without an urban
+canopy model makes the same simplification. A zone therefore marks a cell as
+urban, but does not change its urban surface.
 
 The category-specific defaults applied by this branch are:
 

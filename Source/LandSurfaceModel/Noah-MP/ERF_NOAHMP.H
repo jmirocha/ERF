@@ -81,6 +81,33 @@ public:
         // erf.nc_init_file_<lev>; an idealized one has none (see Init).
         m_idealized_init = (sc.init_type != InitType::WRFInput &&
                             sc.init_type != InitType::Metgrid);
+        m_wrfinput_init = (sc.init_type == InitType::WRFInput);
+
+        // What a disagreement between Noah-MP's land mask (XLAND of its setup file) and
+        // ERF's (lmask_lev) does; see check_land_mask.
+        amrex::ParmParse pp("erf");
+        std::string mask_check = "abort";
+        pp.query("noahmp_mask_check", mask_check);
+        if (mask_check == "abort") {
+            m_mask_check = MaskCheck::Abort;
+        } else if (mask_check == "warn") {
+            m_mask_check = MaskCheck::Warn;
+        } else if (mask_check == "off") {
+            m_mask_check = MaskCheck::Off;
+        } else {
+            amrex::Abort("erf.noahmp_mask_check must be abort, warn or off");
+        }
+    }
+
+    // ERF's land mask is final here (set from erf.is_land or the init file's LANDMASK), so
+    // compare it with Noah-MP's on a level that runs the driver; see check_land_mask.
+    void
+    set_terrain_inputs (const amrex::Vector<std::unique_ptr<amrex::MultiFab>>& /*sst_in*/,
+                        const amrex::Vector<std::unique_ptr<amrex::iMultiFab>>& lmask_in) override
+    {
+        if (!m_has_nc_file || m_checked_land_mask || lmask_in.empty() || !lmask_in[0]) { return; }
+        check_land_mask(*lmask_in[0]);
+        m_checked_land_mask = true;
     }
 
     // Whether this level runs the Noah-MP driver on a land setup file of its own (level 0
@@ -241,6 +268,18 @@ public:
     void
     Read_Lsm_Restart (const std::string& dir) override;
 
+    void
+    Read_Lsm_Restart (const std::string& dir, const amrex::Vector<int>& nest_file_slots) override;
+
+    std::vector<erf_wrf_nest::NoahmpRestartEntry>
+    Get_Lsm_Restart_Entries () const override { return m_nest_identities; }
+
+    void
+    Set_WRF_Nest_Hierarchy (const erf_wrf_nest::WRFNestHierarchy* hierarchy) override
+    {
+        m_wrf_hierarchy = hierarchy;
+    }
+
     // --- Advance_With_State pipeline helpers (ERF_NOAHMP_Advance.cpp) ---------
 
     // Fine-level (lev>0) coupling data/flux fill by interpolation from level 0,
@@ -335,10 +374,20 @@ public:
 
 private:
 
-    // Runs fn(noahmpio) per local block on a land-owning MPI subcommunicator, so a
-    // rank with zero local boxes doesn't join the collective nf90_create in
-    // WriteLand/WriteRestart/ReadRestart. ERF_NOAHMP_IO.cpp.
-    void with_land_comm (const std::function<void(NoahmpIO_type&)>& fn) const;
+    // Compare ERF's land mask with the columns Noah-MP integrates (not open water by
+    // XLAND, not sea ice by XICE), count the cells where they disagree, list the first
+    // few of each kind, and abort or warn as erf.noahmp_mask_check says. Collective.
+    // ERF_NOAHMP_Init.cpp.
+    void check_land_mask (const amrex::iMultiFab& lmask);
+
+    // Runs fn(noahmpio, is_first, is_last, nest_idx) per local block on a
+    // land-owning MPI subcommunicator, so a rank with zero local boxes doesn't
+    // join collective NetCDF open/close in WriteLand/WriteRestart/ReadRestart.
+    // For single-nest levels (m_num_nests <= 1), nest_idx is -1 (-> Level_<lev>.nc).
+    // For sibling multi-nest levels (m_num_nests > 1), iterates nest-by-nest
+    // with per-nest subcommunicators and nest_idx = 0..m_num_nests-1 (-> Level_<lev>_<n>.nc).
+    // ERF_NOAHMP_IO.cpp.
+    void with_land_comm (const std::function<void(NoahmpIO_type&, bool, bool, int)>& fn) const;
 
     // lsm data var count = fixed 2D fields + runtime soil profile (3 x m_nsoil).
     // Finalized once m_nsoil is known; the fixed-field count is a safe lower bound.
@@ -406,12 +455,24 @@ private:
     // LSM flux variables at level 0
     amrex::Array<amrex::MultiFab*, LsmFlux_NOAHMP::NumVars> lsm_lev0_flux {};
 
-    // Number of Noah-MP soil layers, set from erf.lsm_nsoil (identical on every rank,
-    // so no broadcast needed for the collective writes). Asserted vs namelist NSOIL.
+    // Number of Noah-MP soil and snow layers (NSOIL from erf.lsm_nsoil, NSNOW from namelist).
     int m_nsoil = 4;
+    int m_nsnow = 4;
+
+    // Shared validated WRF nest hierarchy (non-owning pointer supplied by ERF).
+    const erf_wrf_nest::WRFNestHierarchy* m_wrf_hierarchy = nullptr;
+
+    // Canonical per-nest checkpoint identities for this level (parallel to nest_idx).
+    std::vector<erf_wrf_nest::NoahmpRestartEntry> m_nest_identities;
 
     // Vector to store NoahmpIO objects at a level
     NoahmpIO_vector noahmpio_vect;
+
+    // Number of WRF nests on this level (1 for single-nest / idealized / level 0;
+    // nc_init_file[lev].size() when > 1 disjoint sibling nests share this level)
+    // and per-block owning nest index (parallel to noahmpio_vect).
+    int m_num_nests = 1;
+    amrex::Vector<int> m_block_nest_id;
 
     // Pinned memory buffers for host/device coupling to Noah-MP
     amrex::Vector<std::unique_ptr<amrex::FArrayBox>> noahmp_input_tmp;
@@ -443,6 +504,18 @@ private:
 
     // Not initialized from WRF or metgrid files (set in Define).
     bool m_idealized_init = false;
+
+    // Initialized from wrfinput files (set in Define): the land setup file should be the
+    // level's erf.nc_init_file_<lev> (see noahmp_preflight).
+    bool m_wrfinput_init = false;
+
+    // What a land-mask disagreement does (erf.noahmp_mask_check, set in Define).
+    enum struct MaskCheck { Abort, Warn, Off };
+    MaskCheck m_mask_check = MaskCheck::Abort;
+
+    // Set once check_land_mask has run on this level's driver state; reset by Init, which
+    // rebuilds that state.
+    bool m_checked_land_mask = false;
 
     // Set once a land step has seen valid radiation inputs (or warned that a model
     // that never writes them is in use), so the check in Advance_With_State (a global

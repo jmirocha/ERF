@@ -510,6 +510,7 @@ SurfaceLayer::update_fluxes (const int& lev,
                              const std::unique_ptr<MultiFab>& walldist,
                              int max_iters)
 {
+    BL_PROFILE("SurfaceLayer::update_fluxes()");
     auto reset_failure = [this] () {
         auto* failure = m_surface_conversion_failure.dataPtr();
         ParallelFor(1, [=] AMREX_GPU_DEVICE (int) noexcept
@@ -642,7 +643,7 @@ SurfaceLayer::update_fluxes (const int& lev,
     // ***************************************************************
     // Iterate the fluxes if moeng type
     // First iterate over land -- the only model for surface roughness
-    // over land is RoughCalcType::CONSTANT
+    // over land is fixed: RoughCalcType::CONSTANT, or VEGETATION_TABLE (per column, planar only)
     // ***************************************************************
     if (flux_type == FluxCalcType::MOENG ||
         flux_type == FluxCalcType::ROTATE) {
@@ -652,14 +653,14 @@ SurfaceLayer::update_fluxes (const int& lev,
                             (moist_type == MoistCalcType::ADIABATIC) );
         if (m_terrain_type != TerrainType::EB) {
             if (theta_type == ThetaCalcType::HEAT_FLUX) {
-                if (rough_type_land == RoughCalcType::CONSTANT) {
+                if (land_roughness_is_fixed()) {
                     surface_flux most_flux(surf_temp_flux, surf_moist_flux, cons_qflux);
                     compute_fluxes(lev, max_iters, cons_in, most_flux, is_land);
                 } else {
                     amrex::Abort("Unknown value for rough_type_land");
                 }
             } else if (theta_type == ThetaCalcType::SURFACE_TEMPERATURE) {
-                if (rough_type_land == RoughCalcType::CONSTANT) {
+                if (land_roughness_is_fixed()) {
                     surface_temp most_flux(surf_temp_flux, surf_moist_flux, cons_qflux,
                                            m_face.coordDir(), m_face.isLow());
                     compute_fluxes(lev, max_iters, cons_in, most_flux, is_land);
@@ -668,7 +669,7 @@ SurfaceLayer::update_fluxes (const int& lev,
                 }
             } else if ((theta_type == ThetaCalcType::ADIABATIC) &&
                        (moist_type == MoistCalcType::ADIABATIC)) {
-                if (rough_type_land == RoughCalcType::CONSTANT) {
+                if (land_roughness_is_fixed()) {
                     adiabatic most_flux(surf_temp_flux, surf_moist_flux);
                     compute_fluxes(lev, max_iters, cons_in, most_flux, is_land);
                 } else {
@@ -715,7 +716,7 @@ SurfaceLayer::update_fluxes (const int& lev,
     // ***************************************************************
     // Iterate the fluxes if moeng type
     // Next iterate over sea -- the models for surface roughness
-    // over sea are CHARNOCK, DONELAN, MODIFIED_CHARNOCK or WAVE_COUPLED
+    // over sea are CONSTANT (z0_const), CHARNOCK, DONELAN, MODIFIED_CHARNOCK or WAVE_COUPLED
     // NOTE: Sea surface fluxes are not supported for EB terrain
     // ***************************************************************
     if ((flux_type == FluxCalcType::MOENG ||
@@ -725,8 +726,19 @@ SurfaceLayer::update_fluxes (const int& lev,
         // NOTE: Do not allow default to adiabatic over sea (we have Qvs at surface)
         // Do we have a constant flux for moisture over sea?
         bool cons_qflux = (moist_type == MoistCalcType::MOISTURE_FLUX);
+        // The wave fields come from a wave model, through a driver at level 0 only
+        if (rough_type_sea == RoughCalcType::WAVE_COUPLED &&
+            (!m_Hwave_lev[lev] || !m_Lwave_lev[lev])) {
+            amrex::Abort("erf.most.roughness_type_sea = wave_coupled needs the wave height and "
+                         "wavelength from a wave model, which nothing supplies at level " +
+                         std::to_string(lev) + ": run ERF coupled to WW3 through COASTER, "
+                         "which supplies them at level 0 only");
+        }
             if (theta_type == ThetaCalcType::HEAT_FLUX) {
-                if (rough_type_sea == RoughCalcType::CHARNOCK) {
+                if (rough_type_sea == RoughCalcType::CONSTANT) {
+                    surface_flux most_flux(surf_temp_flux, surf_moist_flux, cons_qflux);
+                    compute_fluxes(lev, max_iters, cons_in, most_flux, is_land);
+                } else if (rough_type_sea == RoughCalcType::CHARNOCK) {
                     surface_flux_charnock most_flux(surf_temp_flux, surf_moist_flux,
                                                     cnk_a, smooth_flow_visc, cons_qflux);
                     compute_fluxes(lev, max_iters, cons_in, most_flux, is_land);
@@ -747,7 +759,11 @@ SurfaceLayer::update_fluxes (const int& lev,
                 }
 
             } else if (theta_type == ThetaCalcType::SURFACE_TEMPERATURE) {
-                if (rough_type_sea == RoughCalcType::CHARNOCK) {
+                if (rough_type_sea == RoughCalcType::CONSTANT) {
+                    surface_temp most_flux(surf_temp_flux, surf_moist_flux, cons_qflux,
+                                           m_face.coordDir(), m_face.isLow());
+                    compute_fluxes(lev, max_iters, cons_in, most_flux, is_land);
+                } else if (rough_type_sea == RoughCalcType::CHARNOCK) {
                     surface_temp_charnock most_flux(surf_temp_flux, surf_moist_flux,
                                                     cnk_a, smooth_flow_visc, cons_qflux);
                     compute_fluxes(lev, max_iters, cons_in, most_flux, is_land);
@@ -769,7 +785,10 @@ SurfaceLayer::update_fluxes (const int& lev,
 
             } else if ((theta_type == ThetaCalcType::ADIABATIC) &&
                     (moist_type == MoistCalcType::ADIABATIC)) {
-                if (rough_type_sea == RoughCalcType::CHARNOCK) {
+                if (rough_type_sea == RoughCalcType::CONSTANT) {
+                    adiabatic most_flux(surf_temp_flux, surf_moist_flux);
+                    compute_fluxes(lev, max_iters, cons_in, most_flux, is_land);
+                } else if (rough_type_sea == RoughCalcType::CHARNOCK) {
                     adiabatic_charnock most_flux(surf_temp_flux, surf_moist_flux,
                                                  cnk_a, smooth_flow_visc);
                     compute_fluxes(lev, max_iters, cons_in, most_flux, is_land);
@@ -1011,6 +1030,42 @@ SurfaceLayer::fill_planar_boundary (const int& lev, MultiFab& mf)
         m_planar_bndry[lev].fill(mf, m_geom[lev].periodicity());
         m_planar_bndry[lev].reconcile_outside_domain(mf, m_geom[lev]);
     }
+}
+
+void
+SurfaceLayer::set_land_roughness (int lev, const MultiFab& z0_columns)
+{
+    AMREX_ALWAYS_ASSERT_WITH_MESSAGE(land_roughness_is_fixed(),
+        "SurfaceLayer::set_land_roughness needs most.roughness_type_land = constant or "
+        "vegetation_table");
+    AMREX_ALWAYS_ASSERT_WITH_MESSAGE(m_face.coordDir() == 2 && m_face.isLow() &&
+                                     m_terrain_type != TerrainType::EB,
+        "SurfaceLayer::set_land_roughness is defined for the planar z-low face only");
+    AMREX_ALWAYS_ASSERT(lev < static_cast<int>(z_0.size()) && z_0[lev].ok());
+    AMREX_ALWAYS_ASSERT(z0_columns.nComp() == 1 && z0_columns.boxArray().ixType().cellCentered());
+
+    // The map's 2D grids hold one box per column region; the planar z0 may hold several
+    // copies of a box (a grid split in z). Every copy receives the map's values, its ghost
+    // columns included: fill_planar_boundary below fills the interior, periodic and
+    // outside-domain ghosts again, but not those at a coarse/fine boundary, which the
+    // fluxes on the grown boxes read.
+    const IntVect ng = z_0[lev].nGrowVect();
+    MultiFab z0_new(z_0[lev].boxArray(), z_0[lev].DistributionMap(), 1, ng);
+    z0_new.setVal(Real(-1.0));
+    z0_new.ParallelCopy(z0_columns, 0, 0, 1, z0_columns.nGrowVect(), ng);
+
+    for (MFIter mfi(z_0[lev], TilingIfNotGPU()); mfi.isValid(); ++mfi) {
+        const Box& bx = mfi.growntilebox(ng);
+        const auto src = z0_new.const_array(mfi);
+        const auto dst = z_0[lev].array(mfi);
+        ParallelFor(bx, [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept
+        {
+            // A water column (value <= 0) keeps its roughness (sea, or z0_const).
+            if (src(i, j, k) > Real(0.0)) { dst(i, j, k) = src(i, j, k); }
+        });
+    }
+    fill_planar_boundary(lev, z_0[lev]);
+    check_zref_above_z0(lev);
 }
 
 Real
@@ -2929,6 +2984,7 @@ SurfaceLayer::fill_qsurf_with_qsat (const int& lev,
         const bool z_face = (dir == 2);
         const bool low_face = m_face.isLow();
 
+        const SatMethod sat_method = SolverChoice::saturation_method;
         ParallelFor(gtbx, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept
         {
             if (fail->skip_qsat) { return; }
@@ -2963,7 +3019,7 @@ SurfaceLayer::fill_qsurf_with_qsat (const int& lev,
                 Real t_absolute = t_surface;
                 if (erf_surface_temperature::theta_to_temperature(
                         t_surface, pressure.pressure, rdOcp, t_absolute)) {
-                    erf_qsatw(t_absolute, pressure.pressure * Real(0.01), q_surf_arr(i,j,k));
+                    erf_qsatw(t_absolute, pressure.pressure * Real(0.01), q_surf_arr(i,j,k), sat_method);
                 } else {
                     erf_surface_temperature::record_conversion_failure(fail, authoritative, erf_surface_temperature::ConversionError::bad_theta_to_temperature,
                         i, j, k, rho, rho_theta, rho_qv, t_surface,
@@ -3471,7 +3527,14 @@ SurfaceLayer::fill_qsurf_with_skin_moisture (const int& lev,
     const Real dz = m_geom[lev].CellSize(2);
     const bool have_rho_qv = cons_in.nComp() > RhoQ1_comp;
     const bool use_resistances = m_skin_moisture_resistances_lev[lev] != 0;
-    const Real hs = m_skin_moisture_hs_lev[lev];
+    // With the two-stream balance's C1 from the soil, the bare-soil share of the two-source
+    // flux, on the layout of the moisture field (erf.radiation.seb_moisture_c1_from_soil).
+    MultiFab* ground_share = (use_resistances && lev < static_cast<int>(m_skin_ground_share_lev.size()))
+                           ? m_skin_ground_share_lev[lev] : nullptr;
+    AMREX_ALWAYS_ASSERT_WITH_MESSAGE(
+        ground_share == nullptr || (ground_share->boxArray() == moisture.boxArray() &&
+                                    ground_share->DistributionMap() == moisture.DistributionMap()),
+        "The bare-soil share of the latent heat is not on the layout of the skin moisture.");
     const auto *const qvm_ptr  = m_ma.get_average(lev, 4); // reference-height mixing ratio
     const auto *const umm_ptr  = m_ma.get_average(lev, 6); // horizontal velocity magnitude
     const auto *const zref_ptr = m_ma.get_zref(lev);       // reference height
@@ -3497,6 +3560,7 @@ SurfaceLayer::fill_qsurf_with_skin_moisture (const int& lev,
                                                   Array4<int> {};
         const auto skin_arr = skin.const_array(mfi);
         const auto moist_arr = moisture.const_array(mfi);
+        const auto share_arr = ground_share ? ground_share->array(mfi) : Array4<Real>{};
         const auto cons_arr = cons_in.const_array(mfi);
         const auto z_arr    = (z_phys_nd) ? z_phys_nd->const_array(mfi) :
                                             Array4<const Real> {};
@@ -3507,6 +3571,7 @@ SurfaceLayer::fill_qsurf_with_skin_moisture (const int& lev,
         const auto ustar_arr = u_star[lev]->const_array(mfi);
         const auto olen_arr = olen[lev]->const_array(mfi);
 
+        const SatMethod sat_method = SolverChoice::saturation_method;
         ParallelFor(gtbx, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept
         {
             const int li = amrex::min(amrex::max(i, i_lo), i_hi);
@@ -3545,7 +3610,7 @@ SurfaceLayer::fill_qsurf_with_skin_moisture (const int& lev,
                 return;
             }
             Real q_sat = Real(0.0);
-            erf_qsatw(t_skin, pressure.pressure * Real(0.01), q_sat);
+            erf_qsatw(t_skin, pressure.pressure * Real(0.01), q_sat, sat_method);
 
             Real q_surf_value = Real(0.0);
             if (use_resistances) {
@@ -3559,11 +3624,18 @@ SurfaceLayer::fill_qsurf_with_skin_moisture (const int& lev,
                     sfuns, zref_arr(li,lj,k), z0_arr(li,lj,k), ustar_arr(li,lj,k),
                     olen_arr(li,lj,k), umm_arr(li,lj,k), wsmin, KAPPA, bogus_large_value);
                 const Real r_c = canopy_resistance(
-                    moist_arr(li,lj,k,CanopyResistanceWithoutVPD), hs, q_sat, q_air);
+                    moist_arr(li,lj,k,CanopyResistanceWithoutVPD),
+                    moist_arr(li,lj,k,VaporDeficitParameter), q_sat, q_air);
                 q_surf_value = two_source_surface_mixing_ratio(
                     r_a, r_c, moist_arr(li,lj,k,SoilResistance),
                     moist_arr(li,lj,k,VegetationFraction), q_sat,
                     moist_arr(li,lj,k,GroundRelativeHumidity), q_air);
+                if (share_arr && i == li && j == lj) {
+                    share_arr(i,j,k) = two_source_ground_share(
+                        r_a, r_c, moist_arr(li,lj,k,SoilResistance),
+                        moist_arr(li,lj,k,VegetationFraction), q_sat,
+                        moist_arr(li,lj,k,GroundRelativeHumidity), q_air);
+                }
             } else {
                 q_surf_value = surface_mixing_ratio(moist_arr(li,lj,k,SoilFactor), q_sat, q_air);
             }
@@ -3592,13 +3664,14 @@ SurfaceLayer::update_pblh (const int& lev,
                            MultiFab* z_phys_cc,
                            const MoistureComponentIndices& moisture_indices)
 {
+    BL_PROFILE("SurfaceLayer::update_pblh()");
     if (pblh_type == PBLHeightCalcType::MYNN25) {
         MYNNPBLH estimator;
         compute_pblh(lev, vars, z_phys_cc, estimator, moisture_indices);
-    } else if (pblh_type == PBLHeightCalcType::YSU || pblh_type == PBLHeightCalcType::MRF)
+    } else if (pblh_type == PBLHeightCalcType::MYNNEDMF ||
+               pblh_type == PBLHeightCalcType::YSU || pblh_type == PBLHeightCalcType::MRF)
     {
-        //amrex::Error("YSU/MRF PBLH calc not implemented yet");
-        // PBLH for MRF/YSU is computed inside ComputeDiffusivityMRF
+        // PBLH for MYNNEDMF/MRF/YSU is computed by that PBL scheme
         // and written back via set_pblh(). Nothing to do here.
     }
 }

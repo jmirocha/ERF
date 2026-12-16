@@ -81,7 +81,12 @@ ERF::make_eb_factories (int lev, const BoxArray& ba, const DistributionMapping& 
          solverChoice.terrain_type == TerrainType::ImmersedForcing ||
          solverChoice.buildings_type == BuildingsType::ImmersedForcing)
     {
-        const amrex::EB2::IndexSpace& ebis = amrex::EB2::IndexSpace::top();
+        // Fitted-terrain building geometry is deferred until this level's z_phys exists.
+        if (defer_fitted_building_eb()) { return; }
+        if (lev >= static_cast<int>(eb_index_space.size()) || eb_index_space[lev] == nullptr) {
+            amrex::Abort("The EB index space is unavailable before factory construction");
+        }
+        const amrex::EB2::IndexSpace& ebis = *eb_index_space[lev];
         const EB2::Level& eb_level = ebis.getLevel(geom[lev]);
         if (solverChoice.terrain_type == TerrainType::EB) {
             eb[lev]->make_all_factories(lev, geom[lev], ba, dm, eb_level,
@@ -98,6 +103,234 @@ ERF::make_eb_factories (int lev, const BoxArray& ba, const DistributionMapping& 
 }
 
 // Make a new level from scratch using provided BoxArray and DistributionMapping.
+void
+ERF::regrid (int lbase, Real time, bool initial)
+{
+#ifdef ERF_USE_NETCDF
+    if (solverChoice.init_type == InitType::WRFInput) {
+        if (lbase >= max_level) { return; }
+
+        int new_finest = finest_level;
+        Vector<BoxArray> new_grids(finest_level + 2);
+        MakeNewGridsWithWRF(lbase, time, new_finest, new_grids);
+
+        AMREX_ALWAYS_ASSERT(new_finest <= finest_level + 1);
+
+        bool coarse_ba_changed = false;
+        for (int lev = lbase + 1; lev <= new_finest; ++lev) {
+            if (lev <= finest_level) {
+                const bool ba_changed = (new_grids[lev] != grids[lev]);
+                if (ba_changed || coarse_ba_changed) {
+                    BoxArray level_grids = grids[lev];
+                    DistributionMapping level_dmap = dmap[lev];
+                    if (ba_changed) {
+                        level_grids = new_grids[lev];
+                        level_dmap = MakeDistributionMap(lev, level_grids);
+                    }
+                    RemakeLevel(lev, time, level_grids, level_dmap);
+                    SetBoxArray(lev, level_grids);
+                    SetDistributionMap(lev, level_dmap);
+                }
+                coarse_ba_changed = ba_changed;
+            } else {
+                DistributionMapping new_dmap = MakeDistributionMap(lev, new_grids[lev]);
+                MakeNewLevelFromCoarse(lev, time, new_grids[lev], new_dmap);
+                SetBoxArray(lev, new_grids[lev]);
+                SetDistributionMap(lev, new_dmap);
+            }
+        }
+
+        for (int lev = new_finest + 1; lev <= finest_level; ++lev) {
+            ClearLevel(lev);
+            ClearBoxArray(lev);
+            ClearDistributionMap(lev);
+        }
+
+        finest_level = new_finest;
+        return;
+    }
+#endif
+    AmrCore::regrid(lbase, time, initial);
+}
+
+#ifdef ERF_USE_NETCDF
+BoxArray
+ERF::build_wrf_nest_boxarray (int lev) const
+{
+    AMREX_ALWAYS_ASSERT(lev > 0 && lev < static_cast<int>(active_wrf_boxes_at_level.size()));
+    const auto& active = active_wrf_boxes_at_level[lev];
+    AMREX_ALWAYS_ASSERT(!active.empty());
+
+    const IntVect& rr = ref_ratio[lev - 1];
+    const IntVect eff_mgs = effectiveMaxGridSize(lev);
+    const IntVect bf_lev = blockingFactor(lev);
+
+    // Every fine box must be coarsenable by ref_ratio[lev-1] (required by AMReX
+    // average_down, FluxRegister, and FillPatch across the coarse-fine interface).
+    // Always split in coarse index space so no coarse cell is ever split across
+    // neighboring fine boxes for any refinement ratio (even or odd, e.g. 2:1, 3:1, 4:1).
+    IntVect crse_mgs(1);
+    for (int d = 0; d < AMREX_SPACEDIM; ++d) {
+        if (rr[d] > 1 && eff_mgs[d] < rr[d]) {
+            bool needs_split = false;
+            for (const Box& nest_bx : active) {
+                if (nest_bx.length(d) > eff_mgs[d]) {
+                    needs_split = true;
+                    break;
+                }
+            }
+            if (needs_split) {
+                amrex::Abort("WRF nest at level " + std::to_string(lev) +
+                             ": amr.max_grid_size[" + std::to_string(d) + "] = " +
+                             std::to_string(eff_mgs[d]) +
+                             " is smaller than amr.ref_ratio[" + std::to_string(d) + "] = " +
+                             std::to_string(rr[d]) +
+                             "; cannot partition fine boxes into coarsenable pieces.");
+            }
+        }
+        int cm = amrex::max(1, eff_mgs[d] / rr[d]);
+        const int crse_bf = amrex::max(1, bf_lev[d] / rr[d]);
+        if (crse_bf > 1 && cm >= crse_bf) {
+            cm = (cm / crse_bf) * crse_bf;
+        }
+        crse_mgs[d] = cm;
+    }
+
+    // Sort active nest boxes canonically by spatial corner so the constructed
+    // BoxArray (and downstream MPI distribution) is strictly invariant to
+    // arbitrary file ordering in erf.nc_init_file_<lev>.
+    Vector<Box> sorted_active = active;
+    std::sort(sorted_active.begin(), sorted_active.end(),
+              [] (const Box& a, const Box& b) {
+                  for (int d = AMREX_SPACEDIM - 1; d >= 0; --d) {
+                      if (a.smallEnd(d) != b.smallEnd(d)) { return a.smallEnd(d) < b.smallEnd(d); }
+                  }
+                  for (int d = AMREX_SPACEDIM - 1; d >= 0; --d) {
+                      if (a.bigEnd(d) != b.bigEnd(d)) { return a.bigEnd(d) < b.bigEnd(d); }
+                  }
+                  return false;
+              });
+
+    BoxList combined;
+    for (const Box& nest_bx : sorted_active) {
+        if (!nest_bx.coarsenable(rr)) {
+            std::ostringstream os;
+            os << "WRF nest at level " << lev << ": active nest box " << nest_bx
+               << " is not coarsenable by ref_ratio " << rr << ".";
+            amrex::Abort(os.str());
+        }
+        BoxList crse_bl;
+        crse_bl.push_back(amrex::coarsen(nest_bx, rr));
+        BoxArray nest_ba(std::move(crse_bl), crse_mgs);
+        nest_ba.refine(rr);
+        for (int i = 0; i < nest_ba.size(); ++i) {
+            combined.push_back(nest_ba[i]);
+        }
+    }
+
+    BoxArray result(std::move(combined));
+    AMREX_ALWAYS_ASSERT_WITH_MESSAGE(result.isDisjoint(),
+        "build_wrf_nest_boxarray: constructed WRF nest BoxArray is not disjoint");
+    AMREX_ALWAYS_ASSERT_WITH_MESSAGE(result.coarsenable(rr),
+        "build_wrf_nest_boxarray: constructed WRF nest BoxArray is not coarsenable by ref_ratio");
+    return result;
+}
+
+void
+ERF::MakeNewGridsWithWRF (int lbase, Real time, int& new_finest, Vector<BoxArray>& new_grids)
+{
+    if (solverChoice.init_type == InitType::WRFInput) {
+        // Guard before AmrMesh::MakeNewGrids: if max_grid_size < ref_ratio in any
+        // refined direction on a WRF-initialized level, AMReX cannot form coarsenable
+        // fine boxes and would otherwise abort with a cryptic internal message.
+        for (int lev = lbase + 1; lev <= max_level; ++lev) {
+            if (lev >= static_cast<int>(nc_init_file.size()) || nc_init_file[lev].empty()) {
+                continue;
+            }
+            const IntVect& rr = ref_ratio[lev - 1];
+            const IntVect eff_mgs = effectiveMaxGridSize(lev);
+            for (int d = 0; d < AMREX_SPACEDIM; ++d) {
+                if (rr[d] > 1 && eff_mgs[d] < rr[d]) {
+                    amrex::Abort("WRF nest at level " + std::to_string(lev) +
+                                 ": amr.max_grid_size[" + std::to_string(d) + "] = " +
+                                 std::to_string(eff_mgs[d]) +
+                                 " is smaller than amr.ref_ratio[" + std::to_string(d) + "] = " +
+                                 std::to_string(rr[d]) +
+                                 "; cannot partition fine boxes into coarsenable pieces.");
+                }
+            }
+        }
+    }
+
+    AmrMesh::MakeNewGrids(lbase, time, new_finest, new_grids);
+
+    if (solverChoice.init_type != InitType::WRFInput) { return; }
+
+    // Replace Berger-Rigoutsos BoxArrays on WRF-initialized levels with exact
+    // per-nest BoxArrays so narrow gaps between sibling WRF nests are never
+    // bridged into untagged cells regardless of amr.grid_eff or amr.max_grid_size.
+    for (int lev = lbase + 1; lev <= new_finest; ++lev) {
+        if (lev < static_cast<int>(nc_init_file.size()) && !nc_init_file[lev].empty() &&
+            lev < static_cast<int>(active_wrf_boxes_at_level.size()) &&
+            !active_wrf_boxes_at_level[lev].empty())
+        {
+            new_grids[lev] = build_wrf_nest_boxarray(lev);
+        }
+    }
+}
+
+void
+ERF::MakeNewGridsFromScratch (Real time)
+{
+    finest_level = 0;
+    {
+        BoxArray ba = MakeBaseGrids();
+        DistributionMapping dm = MakeDistributionMap(0, ba);
+        MakeNewLevelFromScratch(0, time, ba, dm);
+    }
+
+    if (max_level > 0) {
+        Vector<BoxArray> new_grids(max_level + 1);
+        new_grids[0] = grids[0];
+        do {
+            int new_finest = finest_level;
+            MakeNewGridsWithWRF(finest_level, time, new_finest, new_grids);
+            if (new_finest <= finest_level) { break; }
+            finest_level = new_finest;
+
+            DistributionMapping dm = MakeDistributionMap(new_finest, new_grids[new_finest]);
+            MakeNewLevelFromScratch(new_finest, time, new_grids[new_finest], dm);
+            SetBoxArray(new_finest, new_grids[new_finest]);
+            SetDistributionMap(new_finest, dm);
+        } while (finest_level < max_level);
+
+        if (iterate_on_new_grids) {
+            for (int it = 0; it < max_grid_iterations; ++it) {
+                for (int i = 1; i <= finest_level; ++i) {
+                    new_grids[i] = grids[i];
+                }
+                int new_finest = finest_level;
+                MakeNewGridsWithWRF(0, time, new_finest, new_grids);
+                if (new_finest < finest_level) { break; }
+                finest_level = new_finest;
+
+                bool grids_the_same = true;
+                for (int lev = 1; lev <= new_finest; ++lev) {
+                    if (new_grids[lev] != grids[lev]) {
+                        grids_the_same = false;
+                        DistributionMapping dm = MakeDistributionMap(lev, new_grids[lev]);
+                        MakeNewLevelFromScratch(lev, time, new_grids[lev], dm);
+                        SetBoxArray(lev, new_grids[lev]);
+                        SetDistributionMap(lev, dm);
+                    }
+                }
+                if (grids_the_same) { break; }
+            }
+        }
+    }
+}
+#endif // ERF_USE_NETCDF
+
 // This is called both for initialization and for restart
 // (overrides the pure virtual function in AmrCore)
 // main.cpp --> ERF::InitData --> InitFromScratch --> MakeNewGrids --> MakeNewLevelFromScratch
@@ -105,6 +338,7 @@ ERF::make_eb_factories (int lev, const BoxArray& ba, const DistributionMapping& 
 void ERF::MakeNewLevelFromScratch (int lev, Real time, const BoxArray& ba_in,
                                    const DistributionMapping& dm_in)
 {
+    if_level_creation_time[lev] = time;
     if (auxiliary_inert_tracer) {
         AMREX_ALWAYS_ASSERT_WITH_MESSAGE(restart_chkfile.empty(),
             "M2 auxiliary inert tracer fixture does not support checkpoint/restart");
@@ -177,6 +411,14 @@ void ERF::MakeNewLevelFromScratch (int lev, Real time, const BoxArray& ba_in,
     make_subdomains(ba.simplified_list(), subdomains[lev]);
 
     if (lev == 0) init_bcs();
+
+    // At a fresh start the boundary planes are read here, as soon as init_bcs has set the
+    // values a plane variable that is not read falls back on: with a refined level the gridding
+    // that follows level 0 tags it (ErrorEst), which fills its ghost cells from the planes.
+    // A restart, which also comes through here, reads them in InitData_post as before
+    if (lev == 0 && input_bndry_planes && restart_chkfile.empty()) {
+        read_first_bndry_planes(time);
+    }
 
     // The EB factories of the new grids, which init_stuff defines the state with
     make_eb_factories(lev, ba, dm);
@@ -397,7 +639,9 @@ void ERF::MakeNewLevelFromScratch (int lev, Real time, const BoxArray& ba_in,
         // run forces the same cells
         if (solverChoice.terrain_type == TerrainType::ImmersedForcing ||
             solverChoice.buildings_type == BuildingsType::ImmersedForcing) {
-            make_terrain_blanking(lev);
+            // A restart rebuilds fitted building EB after z_phys is available. WRFInput also
+            // restores building_heights before ReadCheckpointFile performs that rebuild.
+            if (!defer_fitted_building_eb()) { make_terrain_blanking(lev); }
         }
     }
 
@@ -419,6 +663,9 @@ void ERF::MakeNewLevelFromScratch (int lev, Real time, const BoxArray& ba_in,
         // With erf.radiation.seb_init_t_deep_from_file the same for the deep temperature,
         // from the file's TMN.
         init_seb_t_deep_from_file(lev);
+        // With erf.radiation.seb_init_soil_moisture_from_file the same for the surface and
+        // deep soil water, from the layer means of the file's SMOIS.
+        init_seb_soil_moisture_from_file(lev);
     }
 
     // Initialize the non-cons auxiliary tracer only after the host atmospheric
@@ -447,6 +694,9 @@ void ERF::MakeNewLevelFromScratch (int lev, Real time, const BoxArray& ba_in,
                 lev, *detJ_cc[lev], *mapfac[lev][MapFacType::m_x],
                 *mapfac[lev][MapFacType::m_y], measure_diagnostic)) {
             amrex::Abort("SBM M3 static mapped measure: " + measure_diagnostic);
+        }
+        if (!sbm_transport->admit_terrain_geometry(lev, *z_phys_nd[lev], measure_diagnostic)) {
+            amrex::Abort(measure_diagnostic);
         }
     }
 
@@ -592,6 +842,26 @@ fill_qmoist_restart_var (MultiFab& dst, const MultiFab* old_mf, const MultiFab* 
     if (old_mf != nullptr) { dst.ParallelCopy(*old_mf, 0, 0, ncomp); }
     dst.FillBoundary(fine_geom.periodicity());
 }
+
+// Fill the lagged microphysical heating (erf.lagged_mp_heating) on new grids: cells the old
+// grids covered keep their old value, and the rest take the coarse level's (piecewise
+// constant). It is a rate, so the different time steps of the levels do not matter.
+void
+fill_mp_heating (MultiFab& dst, const MultiFab* old_mf, const MultiFab* crse_mf,
+                 const Geometry& crse_geom, const Geometry& fine_geom, const IntVect& ratio)
+{
+    dst.setVal(0.0);
+    if (crse_mf != nullptr) {
+        Vector<BCRec> bcs(1); // unused by pc_interp, which needs no coarse ghost cells
+        for (int dir = 0; dir < AMREX_SPACEDIM; ++dir) {
+            bcs[0].setLo(dir, BCType::foextrap);
+            bcs[0].setHi(dir, BCType::foextrap);
+        }
+        InterpFromCoarseLevel(dst, IntVect(0), IntVect(0), *crse_mf, 0, 0, 1,
+                              crse_geom, fine_geom, ratio, &pc_interp, bcs, 0);
+    }
+    if (old_mf != nullptr) { dst.ParallelCopy(*old_mf, 0, 0, 1); }
+}
 } // namespace erf_detail_MakeNewLevel
 using namespace erf_detail_MakeNewLevel;
 
@@ -603,6 +873,7 @@ void
 ERF::MakeNewLevelFromCoarse (int lev, Real time, const BoxArray& ba,
                              const DistributionMapping& dm)
 {
+    if_level_creation_time[lev] = time;
     AMREX_ALWAYS_ASSERT_WITH_MESSAGE(!auxiliary_inert_tracer,
         "M2 auxiliary inert tracer fixture does not support coarse-to-fine initialization");
     //
@@ -652,6 +923,12 @@ ERF::MakeNewLevelFromCoarse (int lev, Real time, const BoxArray& ba,
     // *******************************************************************************************
     init_stuff(lev, ba, dm, vars_new[lev], vars_old[lev], base_state[lev], z_phys_nd[lev]);
 
+    // The lagged microphysical heating of the new level, from the coarse level's
+    if (solverChoice.lagged_mp_heating) {
+        fill_mp_heating(*mp_heating[lev], nullptr, mp_heating[lev-1].get(),
+                        geom[lev-1], geom[lev], refRatio(lev-1));
+    }
+
     // init_stuff leaves map factors of 1.  A level with no init file of its own takes them from
     // the coarser level; do that now, as MakeNewLevelFromScratch and RemakeLevel do, so they are
     // in place for the detJ average-down below (average_down_detJ reads them).  Interp2DArrays,
@@ -690,7 +967,12 @@ ERF::MakeNewLevelFromCoarse (int lev, Real time, const BoxArray& ba,
     t_new[lev] = time;
     t_old[lev] = time - bogus_large_value;
 
-    init_zphys(lev, time);
+    // A delayed real-data nest with its own file has not read that file yet. Its first z_phys
+    // is only provisional, so do not make its fitted building EB until the read below has
+    // supplied the final terrain and, for WRFInput, building_heights.
+    const bool fitted_buildings_wait_for_file =
+        defer_fitted_building_eb() && has_own_init_file(lev);
+    init_zphys(lev, time, !fitted_buildings_wait_for_file);
     update_terrain_arrays(lev);
 
 #ifdef ERF_USE_WINDFARM
@@ -850,10 +1132,18 @@ ERF::MakeNewLevelFromCoarse (int lev, Real time, const BoxArray& ba,
         }
         rad_interp_from_coarse_pending[lev] = use_surface_only ? 1 : 0;
 
-        // SLM must allocate its exposed fields before ERF reads the WRF
-        // surface fields into them. NoahMP initialization remains deferred
-        // until the atmospheric state has been filled from coarse.
-        if (use_surface_only && solverChoice.lsm_type == LandSurfaceType::SLM) {
+        // SLM must allocate its exposed fields before ERF reads the level's own file into
+        // them (init_from_wrfinput, init_lsm_from_metgrid), whether or not the atmospheric
+        // state comes from the file too: a nest whose file starts after level 0 is made here,
+        // during the run (erf-model/ERF#5559). With its own file the level takes nothing from
+        // its parent, as in MakeNewLevelFromScratch, which also builds SLM before the read.
+        // SLM::Init takes only the layout of the still-empty state here, not its values: the
+        // canopy is set from the air by init_wrfinput_vars on the level's first
+        // Update_Lsm_Vars (a new SLM starts with first_step), after the state is filled, and
+        // the reference height from the terrain on its first Advance (initialize_zrefxy).
+        // NoahMP initialization remains deferred until the atmospheric state has been filled
+        // from coarse.
+        if (solverChoice.lsm_type == LandSurfaceType::SLM) {
             make_lsm_at_level(lev, false, lev-1, false, true);
             lsm_initialized = true;
         }
@@ -971,6 +1261,11 @@ ERF::MakeNewLevelFromCoarse (int lev, Real time, const BoxArray& ba,
     // the same order.
     fill_seb_from_coarse(lev);
 
+    // define_level also wrote the one albedo and emissivity of the inputs; with
+    // erf.radiation.seb_albedo_from_file or seb_emissivity_from_file the level holds the
+    // file's fields again from here, which remake above has put on these grids.
+    apply_seb_surface_maps(lev);
+
     // ********************************************************************************************
     // Initialize the integrator class
     // ********************************************************************************************
@@ -1061,6 +1356,7 @@ ERF::MakeNewLevelFromCoarse (int lev, Real time, const BoxArray& ba,
     // ********************************************************************************************
     // Create the SurfaceLayer arrays at this (new) level
     // ********************************************************************************************
+    apply_custom_binary_surface_data(lev, true);
     for (OrientationIter oit; oit; ++oit) {
         Orientation ori = oit();
         const bool eb_surface_layer = static_cast<int>(ori) == Orientation::zlo() && use_eb_surface_layer();
@@ -1076,6 +1372,9 @@ ERF::MakeNewLevelFromCoarse (int lev, Real time, const BoxArray& ba,
                                                             sst_lev[lev], tsk_lev[lev], lmask_lev[lev], &mapfac[lev]);
         }
     }
+    // The land roughness of each column from its land-use category (land_type_lev, just
+    // filled from the level below): make_SurfaceLayer_at_level has set one z0.
+    apply_seb_roughness_map(lev);
 
     // ********************************************************************************************
     // The RANS wall distance on the new grids: init_stuff reset it to bogus_large_value
@@ -1203,6 +1502,7 @@ ERF::RemakeLevel (int lev, Real time, const BoxArray& ba, const DistributionMapp
 
     std::unique_ptr<MultiFab>  old_psfc      = std::move(mf_PSFC[lev]);
     std::unique_ptr<iMultiFab> old_lmask     = retain(    lmask_lev,lev);
+    std::unique_ptr<iMultiFab> old_underlying_lmask = std::move(underlying_lmask_lev[lev]);
     std::unique_ptr<iMultiFab> old_land_type = retain(land_type_lev,lev);
     std::unique_ptr<iMultiFab> old_soil_type = retain(soil_type_lev,lev);
     std::unique_ptr<MultiFab>  old_precip    = std::move(precip[lev]);
@@ -1217,10 +1517,9 @@ ERF::RemakeLevel (int lev, Real time, const BoxArray& ba, const DistributionMapp
     // was lifted -- before that a level carrying this state could never be regridded.)
     //
     // t_sfc, q_sfc and, with the force-restore hydrology, its deep state and running totals
-    // (TwoStreamRadiation::seb_prognostic_fields).
+    // (ForceRestoreLand::seb_prognostic_fields).
     Vector<std::unique_ptr<MultiFab>> old_seb;
-    if (solverChoice.rad_type == RadiationType::TwoStream &&
-        two_stream_rad.seb_prognostic_active())
+    if (force_restore_land.seb_prognostic_active())
     {
         auto keep = [] (MultiFab* src) -> std::unique_ptr<MultiFab> {
             if (!src) { return nullptr; }
@@ -1229,18 +1528,29 @@ ERF::RemakeLevel (int lev, Real time, const BoxArray& ba, const DistributionMapp
             MultiFab::Copy(*dst, *src, 0, 0, src->nComp(), src->nGrowVect());
             return dst;
         };
-        for (MultiFab* f : two_stream_rad.seb_prognostic_fields(lev)) { old_seb.push_back(keep(f)); }
+        for (MultiFab* f : force_restore_land.seb_prognostic_fields(lev)) { old_seb.push_back(keep(f)); }
     }
 
     // The EB factories of the new grids, which init_stuff defines the state with: built here,
     // before it (erf-model/ERF#5033).  The old state keeps its own copy of the old factory.
     make_eb_factories(lev, ba, dm);
 
+    // init_stuff rebuilds the lagged microphysical heating as zero, so keep it
+    std::unique_ptr<MultiFab> old_mp_heating = std::move(mp_heating[lev]);
+
     //********************************************************************************************
     // This allocates all kinds of things, including but not limited to: solution arrays,
     //      terrain arrays and metrics, and base state.
     // *******************************************************************************************
     init_stuff(lev, ba, dm, temp_lev_new, temp_lev_old, temp_base_state, temp_zphys_nd);
+
+    // Carry the lagged microphysical heating onto the new grids
+    if (solverChoice.lagged_mp_heating) {
+        fill_mp_heating(*mp_heating[lev], old_mp_heating.get(),
+                        (lev > 0) ? mp_heating[lev-1].get() : nullptr,
+                        geom[(lev > 0) ? lev-1 : 0], geom[lev],
+                        (lev > 0) ? refRatio(lev-1) : IntVect(1));
+    }
 
     // init_stuff starts the time averages of this level empty; carry the old sums and their
     // windows onto the new grids, and fill newly covered cells from the coarse level
@@ -1303,9 +1613,11 @@ ERF::RemakeLevel (int lev, Real time, const BoxArray& ba, const DistributionMapp
                      { return (v[l].empty()) ? nullptr : v[l][0].get(); };
 
         Vector<iMultiFab*> new_land = {entry(    lmask_lev,lev),
+                                       underlying_lmask_lev[lev].get(),
                                        entry(land_type_lev,lev),
                                        entry(soil_type_lev,lev)};
-        Vector<iMultiFab*> old_land = {old_lmask.get(), old_land_type.get(), old_soil_type.get()};
+        Vector<iMultiFab*> old_land = {old_lmask.get(), old_underlying_lmask.get(),
+                                       old_land_type.get(), old_soil_type.get()};
         for (int i = 0; i < new_land.size(); i++) {
             if (!new_land[i] || !old_land[i]) { continue; }
             IntVect ngv = new_land[i]->nGrowVect(); ngv[2] = 0;
@@ -1320,12 +1632,11 @@ ERF::RemakeLevel (int lev, Real time, const BoxArray& ba, const DistributionMapp
     // pre-regrid fields never covered -- start from the coarse surface rather than from
     // the scalar default, then copy the retained values on top wherever we still have them.
     //
-    if (solverChoice.rad_type == RadiationType::TwoStream &&
-        two_stream_rad.seb_prognostic_active())
+    if (force_restore_land.seb_prognostic_active())
     {
         if (lev > 0) { fill_seb_from_coarse(lev); }
 
-        const Vector<MultiFab*> new_seb = two_stream_rad.seb_prognostic_fields(lev);
+        const Vector<MultiFab*> new_seb = force_restore_land.seb_prognostic_fields(lev);
         AMREX_ALWAYS_ASSERT(new_seb.size() == old_seb.size());
         for (int i = 0; i < new_seb.size(); i++) {
             if (!new_seb[i] || !old_seb[i]) { continue; }
@@ -1348,6 +1659,13 @@ ERF::RemakeLevel (int lev, Real time, const BoxArray& ba, const DistributionMapp
             new_seb[i]->FillBoundary(geom[lev].periodicity());
         }
     }
+
+    // Put the retained WRF surface fields on the new grids before rebuilding z_phys.
+    // Deferred immersed buildings consume building_heights inside remake_zphys, and the
+    // old field layout no longer matches z_phys after a regrid.
+    wrf_surface_fields.remake(lev, ba2d[lev], dm, geom[lev].periodicity(),
+                              (lev > 0) ? refRatio(lev-1) : IntVect(1),
+                              !has_own_init_file(lev), verbose);
 
     remake_zphys(lev, time, temp_zphys_nd);
     update_terrain_arrays(lev);
@@ -1521,6 +1839,12 @@ ERF::RemakeLevel (int lev, Real time, const BoxArray& ba, const DistributionMapp
     //    swapped its base state in above, before its fill)
     if (lev == 0) { std::swap(temp_base_state, base_state[lev]); }
 
+    // update_terrain_arrays remade z_phys_cc from the nodes; a nested base state (copied above)
+    //    needs the heights that hold it in balance, which its rebuild places
+    if (lev == 0 && nested_base_state(lev)) {
+        build_nested_base_state(lev, base_state[lev]);
+    }
+
     // ********************************************************************************************
     // Copy from new into old just in case
     // ********************************************************************************************
@@ -1642,12 +1966,13 @@ ERF::RemakeLevel (int lev, Real time, const BoxArray& ba, const DistributionMapp
     // those must not survive onto the new grids.
     for (auto& sst : sst_lev[lev]) { sst.reset(); }
     for (auto& tsk : tsk_lev[lev]) { tsk.reset(); }
-    // The wrfinput land and soil fields are data of the initial time that nothing rebuilds:
-    // they are carried onto the new grids, and the columns the old grids did not cover
-    // take the values of level lev-1, which regrid has already put on its new grids.
-    wrf_surface_fields.remake(lev, ba2d[lev], dm, geom[lev].periodicity(),
-                              (lev > 0) ? refRatio(lev-1) : IntVect(1),
-                              !has_own_init_file(lev), verbose);
+    // The wrfinput land, building and soil fields were moved to the new grids above,
+    // before remake_zphys consumed building_heights.  The surface-map options can now
+    // apply those retained values to the newly defined two-stream state.
+    // define_level (inside init_stuff) wrote the one albedo and emissivity of the inputs on
+    // the new grids; with erf.radiation.seb_albedo_from_file or seb_emissivity_from_file
+    // the level holds the file's fields again from here.
+    apply_seb_surface_maps(lev);
     if (lat_m[lev]) {
         lat_m[lev].reset();
     }
@@ -1743,8 +2068,10 @@ ERF::RemakeLevel (int lev, Real time, const BoxArray& ba, const DistributionMapp
         Abort("Regridding level " + std::to_string(lev) + " would rebuild its Noah-MP land "
               "state: the level runs the land model on a setup file of its own, and "
               "NoahmpIO_type redistribution onto new grids is not implemented. Keep that "
-              "level's grids fixed (a refinement box that does not move, or erf.regrid_int "
-              "< 0), or drop its setup file so it takes its land state from level 0.");
+              "level's grids fixed (a refinement box that does not move, erf.regrid_int "
+              "< 0, and no erf.nc_init_file_<lev> entry at that level or below that starts "
+              "after the run, which regrids when it starts), or drop its setup file so it "
+              "takes its land state from level 0.");
     }
 
     // Rebuild SLM arrays after the atmospheric arrays have been remade. The SLM transfer
@@ -1813,6 +2140,7 @@ ERF::RemakeLevel (int lev, Real time, const BoxArray& ba, const DistributionMapp
     // ********************************************************************************************
     // Update the SurfaceLayer arrays at this level
     // ********************************************************************************************
+    apply_custom_binary_surface_data(lev, true);
     for (OrientationIter oit; oit; ++oit) {
         Orientation ori = oit();
         if (m_SurfaceLayer[ori] != nullptr) {
@@ -1830,6 +2158,9 @@ ERF::RemakeLevel (int lev, Real time, const BoxArray& ba, const DistributionMapp
             }
         }
     }
+    // The land roughness of each column from its land-use category (land_type_lev, carried
+    // over from the old grids and the level below): make_SurfaceLayer_at_level has set one z0.
+    apply_seb_roughness_map(lev);
 
     // ********************************************************************************************
     // The RANS wall distance on the new grids: init_stuff reset it to bogus_large_value
@@ -1862,6 +2193,15 @@ ERF::RemakeLevel (int lev, Real time, const BoxArray& ba, const DistributionMapp
     // The custom forcing of this level, on its new grids
     init_custom_forcing(lev, time);
 
+    // SHOC's carried state, on the new grids where the old ones cover them. Elsewhere SHOC
+    // starts afresh, as on a new level.
+    if (native_shoc_driver[lev] && native_shoc_driver[lev]->has_carried_state()) {
+        MultiFab shoc_carried(ba, dm, ShocDriver::NumCarried, 0);
+        ShocDriver::set_carried_state_unknown(shoc_carried);
+        native_shoc_driver[lev]->get_carried_state(shoc_carried);
+        native_shoc_driver[lev]->set_carried_state(shoc_carried);
+    }
+
     // Particle redistribute handled in timeStep() after regrid() completes.
     // Calling it here causes stale-grid crashes.
 }
@@ -1873,6 +2213,9 @@ ERF::RemakeLevel (int lev, Real time, const BoxArray& ba, const DistributionMapp
 void
 ERF::ClearLevel (int lev)
 {
+    if (lev < static_cast<int>(mynnedmf_state.size()) && mynnedmf_state[lev]) {
+        mynnedmf_state[lev]->clear();
+    }
     if (micro) {
         micro->ClearLevel(lev);
         if (lev < static_cast<int>(qmoist.size())) { qmoist[lev].clear(); }
@@ -1886,6 +2229,11 @@ ERF::ClearLevel (int lev)
     }
     if (auxiliary_inert_tracer && auxiliary_inert_tracer->is_defined(lev)) {
         auxiliary_inert_tracer->destroy(lev);
+    }
+    // A fresh SHOC driver: the old one's diagnostics (the cloud fraction radiation reads)
+    // and carried state must not carry over to a level later made again on the same grids
+    if (native_shoc_driver[lev]) {
+        native_shoc_driver[lev] = std::make_unique<ShocDriver>(lev, solverChoice);
     }
     if (sbm_state_manager && sbm_state_manager->is_defined(lev)) {
         sbm_state_manager->destroy(lev);
@@ -1929,6 +2277,7 @@ ERF::ClearLevel (int lev)
     if (solverChoice.compressibility_type[lev] == CompressibilityType::FullyCompressible) {
         lagged_delta_rt[lev].clear();
     }
+    mp_heating[lev].reset();
     avg_xmom[lev].clear();
     avg_ymom[lev].clear();
     avg_zmom[lev].clear();
@@ -1959,6 +2308,7 @@ ERF::ClearLevel (int lev)
     // those must not survive onto the new grids.
     for (auto& sst : sst_lev[lev]) { sst.reset(); }
     for (auto& tsk : tsk_lev[lev]) { tsk.reset(); }
+    underlying_lmask_lev[lev].reset();
     wrf_surface_fields.clear(lev);
     if (lat_m[lev]) {
         lat_m[lev].reset();
@@ -1997,6 +2347,18 @@ ERF::ClearLevel (int lev)
     // builds them again for its new grids; until then nothing may read them.
     if (lev < static_cast<int>(eb.size()) && eb[lev]) {
         eb[lev]->clear_factories();
+    }
+    // Only deferred fitted-building geometry owns one index space per level. Every other EB
+    // path shares the hierarchy made by initializeEB(), so deleting one level must not erase it.
+    if (defer_fitted_building_eb() &&
+        lev < static_cast<int>(eb_index_space.size()) && eb_index_space[lev] != nullptr) {
+        amrex::EB2::IndexSpace::erase(
+            const_cast<amrex::EB2::IndexSpace*>(eb_index_space[lev]));
+        eb_index_space[lev] = nullptr;
+        mapped_building_roof[lev].reset();
+    }
+    if (lev < static_cast<int>(immersed_building_heights.size())) {
+        immersed_building_heights[lev].reset();
     }
 
     // Drop the level from the surface model too, so its level count (used by its
@@ -2042,15 +2404,11 @@ ERF::make_lsm_at_level (int lev, bool from_regrid,
 
     // Defer initialization only when surface-only initialization has not requested it yet.
     if (solverChoice.lsm_type != LandSurfaceType::None && !will_use_surface_only) {
-        //
-        // A level with no land file of its own takes its LSM state from level 0 rather
-        // than from its parent.
-        // For NoahMP: see NOAHMP::interp_from_lev0, which is handed Geom(0) just below).
-        // For SLM: SLM instead uses the selected source level: level 0 for scratch
-        // initialization and the parent for a level created from coarse. For a level-0
-        // source, use the cumulative ratio across every interface beneath the destination;
-        // for an explicit parent source, use the ratio across that parent interface.
-        //
+#ifdef ERF_USE_NETCDF
+        if (solverChoice.init_type == InitType::WRFInput) {
+            lsm.Set_WRF_Nest_Hierarchy(&wrf_nest_hierarchy);
+        }
+#endif
         IntVect RefRatio(1);
         for (int l = 0; l < lev; ++l) { RefRatio *= refRatio(l); }
         lsm.Init(lev, vars_new[lev][Vars::cons], vars_new[lev][Vars::xvel],

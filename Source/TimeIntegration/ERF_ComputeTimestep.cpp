@@ -10,7 +10,7 @@
 #include "Diffusion/ERF_CloudChamberWallFlux.H"
 #include "TimeIntegration/ERF_CloudChamberWallDtGuard.H"
 #include "TimeIntegration/ERF_FixedDtCFLLimit.H"
-#include "TimeIntegration/ERF_VariableBetaSSwitch.H"
+#include "TimeIntegration/ERF_BetaSStabilityLimit.H"
 #include "AuxiliaryState/ERF_AuxiliaryMappedTransport.H"
 #include "Microphysics/SBM/ERF_SBMTransport.H"
 
@@ -65,7 +65,7 @@ ERF::ComputeDt (int step, double cur_time_d)
         }
 
         // Stability of the constant beta_s on this level's terrain (also checked after a regrid)
-        CheckVariableBetaS(lev);
+        CheckBetaSStability(lev);
 
         // Steep terrain next to an inflow or outflow face: checked for every new set of grids
         if (openface_grids[lev] != grids[lev]) {
@@ -225,10 +225,10 @@ ERF::ComputeDiffusiveRates (int lev, Real& rate_mom, Real& rate_scal) const
     const auto& fac = solverChoice.vert_implicit_fac[lev];
     const int nstages = (solverChoice.compressibility_type[lev] != CompressibilityType::FullyCompressible &&
                          solverChoice.timestepping_type[lev] == TimesteppingType::MidPoint) ? 2 : 3;
-    const Real e_uv = ExplicitVerticalFraction(nstages, fac, solverChoice.implicit_momentum_diffusion);
-    const Real e_th = ExplicitVerticalFraction(nstages, fac, solverChoice.implicit_thermal_diffusion);
-    const Real e_ke = ExplicitVerticalFraction(nstages, fac, solverChoice.implicit_ke_diffusion);
-    const Real e_q = ExplicitVerticalFraction(nstages, fac, solverChoice.implicit_moisture_diffusion);
+    const Real e_uv = ExplicitVerticalFraction(nstages, fac, solverChoice.do_implicit_momentum_diffusion(lev));
+    const Real e_th = ExplicitVerticalFraction(nstages, fac, solverChoice.do_implicit_thermal_diffusion(lev));
+    const Real e_ke = ExplicitVerticalFraction(nstages, fac, solverChoice.do_implicit_ke_diffusion(lev));
+    const Real e_q  = ExplicitVerticalFraction(nstages, fac, solverChoice.do_implicit_moisture_diffusion(lev));
     DiffusiveRateSettings set;
     set.variable_dz = variable_dz;
     set.has_q       = (solverChoice.moisture_type != MoistureType::None);
@@ -350,17 +350,18 @@ ERF::ReportTerrainSlopeFactor (int lev, bool force)
 
 /**
  * Implicit acoustic substepping on a terrain-fitted mesh with erf.use_variable_beta_s not given
- * in the inputs: turn on erf.use_variable_beta_s, for all levels and the rest of the run, if
- * erf.beta_s is below the large-Courant stability limit min(sigma^2, 1) on any w-face of level
- * lev (see make_fast_coeffs).  Checked whenever the level has a new set of grids (called by
- * ComputeDt, and by timeStep right after a regrid so that a new level does not take a step with
- * the constant beta_s), and every coarse step on a moving terrain.  Once on, the switch is saved
- * in the checkpoint, so a restarted run keeps it.
+ * in the inputs: raise erf.beta_s, for all levels and the rest of the run, to the large-Courant
+ * stability limit BetaSHighCourantLimit of the steepest w-face of level lev (min(sigma^2, 1) for
+ * erf.beta_s_lambda = 1; see make_fast_coeffs) if it is below it.  Checked whenever the level has
+ * a new set of grids (called by ComputeDt, and by timeStep right after a regrid so that a new
+ * level does not take a step with the smaller beta_s), and every coarse step on a moving terrain.
+ * beta_s is never lowered again, and the raised value is saved in the checkpoint, so a restarted
+ * run keeps it.
  *
  * @param[in] lev   level
  */
 void
-ERF::CheckVariableBetaS (int lev)
+ERF::CheckBetaSStability (int lev)
 {
     beta_s_check_grids.resize(finest_level+1);
 
@@ -370,27 +371,31 @@ ERF::CheckVariableBetaS (int lev)
     const bool new_grids = (beta_s_check_grids[lev] != grids[lev]);
     beta_s_check_grids[lev] = grids[lev];
 
-    if (!fitted || !solverChoice.auto_variable_beta_s || solverChoice.use_variable_beta_s ||
+    if (!fitted || !solverChoice.auto_raise_beta_s || solverChoice.use_variable_beta_s ||
         solverChoice.timestepping_type[lev] != TimesteppingType::RK3_ImplicitSubstep ||
         !(new_grids || moving)) {
         return;
     }
 
     const Real sigma2_max = ComputeMaxTerrainSlope(lev);
-    if (VariableBetaSSwitchNeeded(solverChoice.beta_s, sigma2_max)) {
-        solverChoice.use_variable_beta_s = true;
+    const Real beta_s_stable = StableConstantBetaS(solverChoice.beta_s, sigma2_max,
+                                                   solverChoice.beta_s_lambda);
+    if (beta_s_stable > solverChoice.beta_s) {
         Print() << "Level " << lev << ": erf.beta_s = " << solverChoice.beta_s
-                << " is below the acoustic stability limit min(sigma^2, 1) = "
-                << amrex::min(sigma2_max, one) << " (largest sigma^2 = h_xi^2 + h_eta^2 = "
-                << sigma2_max << "); turning on erf.use_variable_beta_s on all levels"
-                << " (set erf.use_variable_beta_s = false to keep erf.beta_s)" << std::endl;
+                << " is below the acoustic stability limit " << beta_s_stable
+                << " (largest sigma^2 = h_xi^2 + h_eta^2 = " << sigma2_max
+                << ", erf.beta_s_lambda = " << solverChoice.beta_s_lambda
+                << "); raising beta_s to " << beta_s_stable << " on all levels"
+                << " (set erf.use_variable_beta_s = false to keep erf.beta_s,"
+                << " or true for a beta_s that varies with the terrain)" << std::endl;
+        solverChoice.beta_s = beta_s_stable;
     }
 }
 
 /**
  * Return the largest terrain slope sigma^2 = h_xi^2 + h_eta^2 over the w-faces of a level, the
- * quantity make_fast_coeffs sets the variable beta_s from.  ComputeDt compares it with beta_s on
- * a terrain-fitted mesh with implicit acoustic substepping (CheckVariableBetaS).
+ * quantity make_fast_coeffs sets the variable beta_s from.  ComputeDt raises beta_s to its stability
+ * limit on a terrain-fitted mesh with implicit acoustic substepping (CheckBetaSStability).
  *
  * @param[in] lev   level
  */
@@ -853,7 +858,8 @@ ERF::estTimeStep (int level,
         if (sbm_mixing) {
             const auto inputs = erf_sbm::make_stage_mixing_inputs(
                 *sbm_transport, eddyDiffs_lev[level].get(), mapfac[level],
-                ax[level].get(), ay[level].get(), stretched_dz_d[level].data());
+                ax[level].get(), ay[level].get(), stretched_dz_d[level].data(),
+                z_phys_nd[level].get(), z_phys_cc[level].get());
             // The ghost cells the transmissibility reads hold what a stage
             // reads there: ERF's fill of the step's state, made here before
             // the step regrids.
@@ -1119,7 +1125,7 @@ ERF::ComputeSubstepRatio (int level, double estdt_comp_T, long& dt_fast_ratio) c
             //
             // Check dt_sub_max BEFORE dividing by it, and the quotient before casting it.
             // Converting a non-finite or wildly out-of-range double to long is undefined
-            // behaviour and in practice traps, and the division itself raises on a zero
+            // behavior and in practice traps, and the division itself raises on a zero
             // denominator under erf's FPE trapping.  A level handed corrupted state
             // arrives here with an enormous sound speed, hence a vanishing estdt_comp_T
             // and a vanishing dt_sub_max; without this the first symptom is a bare signal
@@ -1177,7 +1183,7 @@ ERF::ComputeSubstepRatio (int level, double estdt_comp_T, long& dt_fast_ratio) c
 
 /**
  * CFL limit of a fixed dt.  On each level from lev_min to finest_level with a new set of grids
- * (at initialisation, on restart unless the checkpoint holds the fixed dt, and after a regrid
+ * (at initialization, on restart unless the checkpoint holds the fixed dt, and after a regrid
  * that changes the cells the level covers; a new box layout over the same cells is not new),
  * a fixed dt above the Courant number min(erf.cfl, 0.8) is lowered, on all levels, to that Courant
  * number on the most constrained level; erf.fixed_fast_dt is scaled with it.  The dt then stays

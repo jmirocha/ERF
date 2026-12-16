@@ -354,6 +354,9 @@ ERF::AverageDownTo (int crse_lev, int scomp, int ncomp, bool do_full_state_and_m
     // Note that vars_new holds velocities not momenta, but we want to do conservative
     //    averaging so we first convert to momentum, then average down, then convert
     //    back to velocities -- only on the valid region
+    // On the x- and y- coarse/fine faces a level owns (ERF_CFFineMomentum.cpp) the conversions
+    //    use the fine cell's density alone (cf_fine_side), so the coarse faces receive the
+    //    average of the momentum the fine level advanced, not one rebuilt with the ghost density
     // ******************************************************************************************
     for (int lev = crse_lev; lev <= crse_lev+1; lev++)
     {
@@ -374,7 +377,7 @@ ERF::AverageDownTo (int crse_lev, int scomp, int ncomp, bool do_full_state_and_m
                             rW_new[lev],
                         Geom(lev).Domain(),
                         domain_bcs_type,
-                        c_vfrac);
+                        c_vfrac, cf_fine_side(lev, vars_new[lev][Vars::cons]));
     }
 
     // The momenta of immersed forcing keep the plain face average with either cell average: it
@@ -384,9 +387,14 @@ ERF::AverageDownTo (int crse_lev, int scomp, int ncomp, bool do_full_state_and_m
     // averaged-down rho, but satisfies div(beta rho u) = S on the coarse level only to within
     // the variation of beta along a coarse face, since the coarse beta is not the fine one
     if (SolverChoice::terrain_type != TerrainType::EB) {
-        // Anelastic or pseudo-incompressible over terrain, or on a flat mesh with map factors other
-        // than one: the momenta as mass fluxes (see average_down_mass_flux)
-        if (solverChoice.compressibility_type[crse_lev] != CompressibilityType::FullyCompressible && cf_interp_mass_flux(crse_lev+1)) {
+        // Over terrain, whatever the equation set, and anelastic or pseudo-incompressible on a flat
+        // mesh with map factors other than one: the momenta as mass fluxes (see
+        // average_down_mass_flux).  Over terrain the plain average of (rho w) does not fit the
+        // coarse (rho u), (rho v) and metric terms, so the covered coarse cells would start each
+        // step with a vertical flux Omega that is not the mean of the fine fluxes; on a compressible
+        // level the divergence this leaves next to a coarse/fine face on sloping ground drives the
+        // flow there
+        if (SolverChoice::mesh_type == MeshType::VariableDz || cf_interp_mass_flux(crse_lev+1)) {
             average_down_mass_flux(crse_lev);
         } else if (has_nonunit_mapfac(crse_lev+1)) {
             // The momenta as mass fluxes: weighted by the face area over the map factor of the
@@ -431,7 +439,7 @@ ERF::AverageDownTo (int crse_lev, int scomp, int ncomp, bool do_full_state_and_m
                             rW_new[lev],
                         Geom(lev).Domain(),
                         domain_bcs_type,
-                        c_vfrac);
+                        c_vfrac, cf_fine_side(lev, vars_new[lev][Vars::cons]));
     }
 }
 

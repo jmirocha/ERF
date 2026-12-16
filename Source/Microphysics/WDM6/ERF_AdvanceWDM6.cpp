@@ -1,5 +1,6 @@
 #include "ERF_WDM6.H"
 #include "ERF_MicrophysicsConstants.H"
+#include "ERF_WSMIceNumber.H"
 #include "ERF_Constants.H"
 #include <AMReX_IArrayBox.H>
 #include <AMReX_Reduce.H>
@@ -128,13 +129,6 @@ Real wdm6_rslopec_exact (Real qc, Real den, Real nc, Real pidnc_arg) {
     // once cloud water exists. It was invisible until cloud water first formed,
     // because with qc <= qmin both legs take the rslopecmax branch instead.
     return Real(1.0) / wdm6_lamdac_exact(qc, den, nc, pidnc_arg);
-}
-
-AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
-Real wdm6_xni_exact (Real qi, Real den, Real qmin_arg) {
-    Real temp = den * amrex::max(qi, qmin_arg);
-    temp = std::sqrt(std::sqrt(temp * temp * temp));
-    return amrex::min(amrex::max(Real(5.38e7) * temp, Real(1.e3)), Real(1.e6));
 }
 
 AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
@@ -696,7 +690,7 @@ void WDM6::Advance (const Real& dt_advance,
 }
 
 void WDM6::AdvanceColumns (const Real& dt_advance,
-                           const SolverChoice& /*solverChoice*/)
+                           const SolverChoice& solverChoice)
 {
     // ---------------------------------------------------------------
     // Dual-mode implementation following WSM6 pattern:
@@ -753,6 +747,17 @@ void WDM6::AdvanceColumns (const Real& dt_advance,
     AMREX_ALWAYS_ASSERT_WITH_MESSAGE(!run_wdm6_fort || m_columns.boxes_span_domain(),
         "WDM6: the Fortran bridge (erf.use_wdm6_cpp_answer = false) requires every box to span "
         "the domain in z (no grids split in z, and no refined levels short of the domain top or bottom)");
+#endif
+
+    // The shared saturation correlation replaces the native Clausius-Clapeyron form
+    // only on request, so the default C++ answer stays bit-for-bit with the Fortran
+    // scheme. Above freezing its ice value follows the water curve, as the native one does.
+    const bool use_shared_sat = solverChoice.override_native_saturation;
+    const SatMethod sat_method = solverChoice.saturation_method;
+#ifdef ERF_USE_WDM6_FORT
+    AMREX_ALWAYS_ASSERT_WITH_MESSAGE(!(use_shared_sat && run_wdm6_fort),
+        "WDM6: erf.override_native_saturation = true requires erf.use_wdm6_cpp_answer = true; "
+        "the Fortran scheme always uses its own saturation pressure");
 #endif
 
     // Physical constants
@@ -856,9 +861,8 @@ void WDM6::AdvanceColumns (const Real& dt_advance,
         // are addressed with the ParallelFor's own k, while the 3D accumulation
         // fields (rain_arr and friends, allocated on cons_in.boxArray()) are
         // addressed at klo. Collapsing the slab to 0 makes those two agree only
-        // when klo happens to be 0, which is every case ERF can currently run
-        // because ERF_InitCustomPert_Bubble.H asserts each box spans the whole
-        // column. Anchoring at klo makes the correspondence hold by
+        // when klo happens to be 0, which a box split in z or a refined patch
+        // aloft does not have. Anchoring at klo makes the correspondence hold by
         // construction, and is bit-identical wherever klo == 0.
         Box box2d(box);
         box2d.makeSlab(2, klo);
@@ -1297,7 +1301,9 @@ void WDM6::AdvanceColumns (const Real& dt_advance,
                     qr_arr(i,j,khi) += inflow_arr(i,j,khi+1,WDM6Sed::qr) * fac;
                     qs_arr(i,j,khi) += inflow_arr(i,j,khi+1,WDM6Sed::qs) * fac;
                     qg_arr(i,j,khi) += inflow_arr(i,j,khi+1,WDM6Sed::qg) * fac;
-                    nr_arr(i,j,khi) += inflow_arr(i,j,khi+1,WDM6Sed::nr) * fac;
+                    // nr is stored as is (m^-3), so its inflow is spread over dz alone
+                    nr_arr(i,j,khi) += inflow_arr(i,j,khi+1,WDM6Sed::nr) * inflow_share
+                                     / delz_arr(i,j,khi);
                     for (int n = 0; n < WDM6Sed::NumComps; ++n) {
                         sed_arr(i,j,khi+1,n) += inflow_arr(i,j,khi+1,n) * inflow_share;
                     }
@@ -1329,7 +1335,9 @@ void WDM6::AdvanceColumns (const Real& dt_advance,
                     const Real tr = ttp / t_arr(i,j,k);
 
                     // Saturation over water
-                    Real qsw = Real(psat) * std::exp(std::log(tr) * xa) * std::exp(xb * (Real(1.0) - tr));
+                    Real qsw = use_shared_sat
+                        ? Real(100.0) * erf_esatw(t_arr(i,j,k), sat_method)
+                        : Real(psat) * std::exp(std::log(tr) * xa) * std::exp(xb * (Real(1.0) - tr));
                     qsw = amrex::min(qsw, wdm6_literal(0.99) * p_arr(i,j,k));
                     qsw = Real(ep2) * qsw / (p_arr(i,j,k) - qsw);
                     qsw = amrex::max(qsw, Real(qmin));
@@ -1337,7 +1345,9 @@ void WDM6::AdvanceColumns (const Real& dt_advance,
                     rhw_arr(i,j,k) = amrex::max(qv_arr(i,j,k) / qsw, Real(qmin));
 
                     // Saturation over ice
-                    Real qsi = (t_arr(i,j,k) < ttp)
+                    Real qsi = use_shared_sat
+                        ? Real(100.0) * erf_esati_or_esatw(t_arr(i,j,k), sat_method)
+                        : (t_arr(i,j,k) < ttp)
                         ? Real(psat) * std::exp(std::log(tr) * xai) * std::exp(xbi * (Real(1.0) - tr))
                         : Real(psat) * std::exp(std::log(tr) * xa) * std::exp(xb * (Real(1.0) - tr));
                     qsi = amrex::min(qsi, wdm6_literal(0.99) * p_arr(i,j,k));
@@ -1420,7 +1430,7 @@ void WDM6::AdvanceColumns (const Real& dt_advance,
                     rslopec2_arr(i,j,k) = rslopec_arr(i,j,k) * rslopec_arr(i,j,k);
                     rslopec3_arr(i,j,k) = rslopec2_arr(i,j,k) * rslopec_arr(i,j,k);
                 }
-                xni_arr(i,j,k) = wdm6_xni_exact(qi_arr(i,j,k), den_arr(i,j,k), Real(qmin));
+                xni_arr(i,j,k) = wsm_ice_number(qi_arr(i,j,k), den_arr(i,j,k), Real(qmin));
             });
 
 
@@ -1521,10 +1531,12 @@ void WDM6::AdvanceColumns (const Real& dt_advance,
 
                 // The face fluxes are what the cells above each face lose: add the
                 // top-down sums of rho*q*dz now, and subtract them after the substeps.
+                // nr is a concentration (m^-3), which is itself the state RhoQ9, so its
+                // sums are of nr*dz, without rho.
                 sedimentation_add_column_sums(sed_arr, WDM6Sed::qr, i, j, klo, khi, Real(1.0),
                     [&](int kk) { return den_arr(i,j,kk) * qr_arr(i,j,kk) * delz_arr(i,j,kk); });
                 sedimentation_add_column_sums(sed_arr, WDM6Sed::nr, i, j, klo, khi, Real(1.0),
-                    [&](int kk) { return den_arr(i,j,kk) * nr_arr(i,j,kk) * delz_arr(i,j,kk); });
+                    [&](int kk) { return nr_arr(i,j,kk) * delz_arr(i,j,kk); });
 
                 for (int n = 1; n <= mstepmax; ++n) {
                     if (n > col_mstep) {
@@ -1605,7 +1617,7 @@ void WDM6::AdvanceColumns (const Real& dt_advance,
                 sedimentation_add_column_sums(sed_arr, WDM6Sed::qr, i, j, klo, khi, Real(-1.0),
                     [&](int kk) { return den_arr(i,j,kk) * qr_arr(i,j,kk) * delz_arr(i,j,kk); });
                 sedimentation_add_column_sums(sed_arr, WDM6Sed::nr, i, j, klo, khi, Real(-1.0),
-                    [&](int kk) { return den_arr(i,j,kk) * nr_arr(i,j,kk) * delz_arr(i,j,kk); });
+                    [&](int kk) { return nr_arr(i,j,kk) * delz_arr(i,j,kk); });
             });
 
             // ============================================================
@@ -2378,9 +2390,7 @@ void WDM6::AdvanceColumns (const Real& dt_advance,
                     return;
                 }
 
-                Real temp = den_arr(i,j,k) * amrex::max(qi_val, Real(qmin));
-                temp = std::sqrt(std::sqrt(temp * temp * temp));
-                xni_arr(i,j,k) = amrex::min(amrex::max(Real(5.38e7) * temp, Real(1.e3)), Real(1.e6));
+                xni_arr(i,j,k) = wsm_ice_number(qi_val, den_arr(i,j,k), Real(qmin));
 
                 // Fortran :2021 eacrs = exp(0.07*(-supcol)); 0.07 is unsuffixed
                 // so it carries the float assumption. Verified by tracing psaci's
@@ -3190,7 +3200,9 @@ void WDM6::AdvanceColumns (const Real& dt_advance,
 
             ParallelFor(box, [=] AMREX_GPU_DEVICE (int i, int j, int k) {
                 const Real tr = ttp / t_arr(i,j,k);
-                Real qsw = Real(psat) * std::exp(std::log(tr) * xa)
+                Real qsw = use_shared_sat
+                         ? Real(100.0) * erf_esatw(t_arr(i,j,k), sat_method)
+                         : Real(psat) * std::exp(std::log(tr) * xa)
                                      * std::exp(xb * (Real(1.) - tr));
                 qsw = amrex::min(qsw, wdm6_literal(0.99) * p_arr(i,j,k));
                 qsw = Real(ep2) * qsw / (p_arr(i,j,k) - qsw);
@@ -3198,7 +3210,9 @@ void WDM6::AdvanceColumns (const Real& dt_advance,
                 qsatw_arr(i,j,k) = qsw;
 
                 Real qsi;
-                if (t_arr(i,j,k) < ttp) {
+                if (use_shared_sat) {
+                    qsi = Real(100.0) * erf_esati_or_esatw(t_arr(i,j,k), sat_method);
+                } else if (t_arr(i,j,k) < ttp) {
                     qsi = Real(psat) * std::exp(std::log(tr) * xai)
                         * std::exp(xbi * (Real(1.) - tr));
                 } else {
@@ -3319,7 +3333,9 @@ void WDM6::AdvanceColumns (const Real& dt_advance,
                 }
 
                 const Real tr = ttp / t_arr(i,j,k);
-                Real qsw = Real(psat) * std::exp(std::log(tr) * xa)
+                Real qsw = use_shared_sat
+                         ? Real(100.0) * erf_esatw(t_arr(i,j,k), sat_method)
+                         : Real(psat) * std::exp(std::log(tr) * xa)
                                      * std::exp(xb * (Real(1.0) - tr));
                 qsw = amrex::min(qsw, wdm6_literal(0.99) * p_arr(i,j,k));
                 qsw = Real(ep2) * qsw / (p_arr(i,j,k) - qsw);

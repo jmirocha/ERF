@@ -433,7 +433,7 @@ are unchanged. The bottom and top plates (``zlo``, ``zhi``) do not accept
 bands and retain their existing temperature settings.
 
 ``temperature_height_edges`` lists finite, strictly increasing heights in
-metres above the floor, starting at 0 and ending at the full chamber height
+meters above the floor, starting at 0 and ending at the full chamber height
 :math:`H`. ``temperature_values`` gives one finite, positive temperature in
 kelvin between each pair of successive edges. For example, on one wet sidewall
 of a **9 m** chamber (not the 1 m runnable example below):
@@ -1363,6 +1363,8 @@ contains no such substitutions.
      - ``Tests/test_files/CloudChamber_Bulk_Legacy/CloudChamber_Bulk_Legacy.i``
    * - Legacy theta/qv configuration
      - ``Tests/test_files/CloudChamber_Legacy_Config/CloudChamber_Legacy_Config.i``
+   * - SuperDroplets near-wall velocity interpolation and RK2 advection
+     - ``Tests/test_files/CloudChamber_SDM_WallInterp/CloudChamber_SDM_WallInterp.i``
 
 A complete dry physical example is included below.
 

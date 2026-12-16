@@ -1211,7 +1211,7 @@ struct LineSampler
         // An interpolated line is sampled on the finest level that holds every cell it reads
         auto interp_plan = [&] (int iline, int ilev) -> const InterpPlan& {
             AMREX_ALWAYS_ASSERT_WITH_MESSAGE(ilev < static_cast<int>(z_cc_lev.size()) && z_cc_lev[ilev] != nullptr,
-                "Line sampling with erf.sample_line_interp needs the cell-centre heights of each level");
+                "Line sampling with erf.sample_line_interp needs the cell-center heights of each level");
             const amrex::MultiFab* z_nd = ilev < static_cast<int>(z_nd_lev.size()) ? z_nd_lev[ilev] : nullptr;
             return cachedInterpPlan(iline, ilev, geom[ilev], geom[0], *z_cc_lev[ilev], z_nd,
                                     level_ptr(volfrac_lev, ilev), level_ptr(ground_lev, ilev), ground_nd);
@@ -1272,7 +1272,7 @@ struct LineSampler
             if (containerHasElement(m_varnames, std::string("z"))) {
                 amrex::MultiFab* z_cc = ilev < static_cast<int>(z_cc_lev.size()) ? z_cc_lev[ilev] : nullptr;
                 AMREX_ALWAYS_ASSERT_WITH_MESSAGE(z_cc != nullptr,
-                    "Line sampling of z needs the cell-centre heights of each level");
+                    "Line sampling of z needs the cell-center heights of each level");
                 amrex::MultiFab::Copy(mf_cc_data, *z_cc, 0, mf_comp, 1, 0);
                 z_comp = mf_comp;
                 mf_comp += 1;
@@ -1450,7 +1450,7 @@ struct LineSampler
                 if (!containerHasElement(m_varnames, std::string(name))) { return; }
                 amrex::MultiFab* tau = get_tau(ilev, tau_type);
                 if (tau != nullptr) {
-                    const bool at_centre = (e1 == amrex::IntVect(0));
+                    const bool at_center = (e1 == amrex::IntVect(0));
                     const int comp = mf_comp;
                     const int ax = e1[0], ay = e1[1], az = e1[2];
                     const int bx = e2[0], by = e2[1], bz = e2[2];
@@ -1462,7 +1462,7 @@ struct LineSampler
                         const auto& out = mf_cc_data.array(mfi);
                         const auto& t = tau->const_array(mfi);
                         amrex::ParallelFor(tbx, [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept {
-                            out(i,j,k,comp) = at_centre ? t(i,j,k) : amrex::Real(0.25) *
+                            out(i,j,k,comp) = at_center ? t(i,j,k) : amrex::Real(0.25) *
                                 (t(i,j,k) + t(i+ax,j+ay,k+az) +
                                  t(i+bx,j+by,k+bz) + t(i+ax+bx,j+ay+by,k+az+bz));
                         });

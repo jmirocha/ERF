@@ -60,14 +60,21 @@ ERF::initHSE (int lev)
         (MultiFab& dens, MultiFab& pres, MultiFab& pi, MultiFab& theta, MultiFab& qv,
          std::unique_ptr<MultiFab>& z_phys_nd_in, std::unique_ptr<MultiFab>& z_phys_cc_in)
     {
-        if (solverChoice.init_type == InitType::MoistBaseState ||
-            solverChoice.init_type == InitType::HindCast)
+        if (solverChoice.init_type == InitType::MoistBaseState)
         {
-            prob->erf_init_dens_hse_moist(dens, z_phys_nd_in, geom[lev], zlevels_stag[lev]);
+            prob->erf_init_dens_hse_moist(dens, z_phys_nd_in, geom[lev], zlevels_stag[lev],
+                                          solverChoice.gravity);
         }
         else if (solverChoice.init_type == InitType::ConstantDensity)
         {
             prob->erf_init_const_dens_hse(dens);
+        }
+        else if (solverChoice.init_type == InitType::Input_Sounding &&
+                 solverChoice.sounding_type == SoundingType::ConstantDensity)
+        {
+            // The density init_state_from_input_sounding gives the state, so that the base
+            //    state matches it and nests across levels
+            dens.setVal(one);
         }
         else if (solverChoice.init_type == InitType::Uniform)
         {
@@ -83,7 +90,8 @@ ERF::initHSE (int lev)
         else
         {
             prob->erf_init_dens_hse_dry(dens, z_phys_nd_in, z_phys_cc_in, geom[lev],
-                                        stretched_dz_h[lev], is_constant_dz, is_stretched_dz);
+                                        stretched_dz_h[lev], is_constant_dz, is_stretched_dz,
+                                        solverChoice.gravity);
         }
 
         if (solverChoice.init_type != InitType::Uniform &&
@@ -191,6 +199,17 @@ ERF::initHSE (int lev)
         // Now copy back into the original arrays
         base_state[lev].ParallelCopy(new_base_state,0,0,base_state[lev].nComp(),
                                      base_state[lev].nGrowVect(),base_state[lev].nGrowVect());
+    }
+
+    // The vertical ghost cells inside the domain, in balance with the grid next to them
+    continue_base_state_hse_vertical(lev, base_state[lev]);
+
+    //
+    // Below the finest level the run allows, the base state is the average of that level's,
+    //   with the cell-center heights placed to hold it in balance (ERF_NestedBaseState.cpp)
+    //
+    if (nested_base_state(lev)) {
+        build_nested_base_state(lev, base_state[lev]);
     }
 
     //

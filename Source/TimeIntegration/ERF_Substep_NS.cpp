@@ -40,7 +40,6 @@ using namespace amrex;
  * @param[in   ]  l_reflux should we add fluxes to the FluxRegisters?
  * @param[in   ]  l_real_bc
  * @param[inout]  cf_fluxes coarse/fine face fluxes: recorded here on a coarse level, imposed on a fine one
- * @param[inout]  mom_reflux_p if not null, the sum of the pressure the horizontal momenta see, added to (ERF_MomentumReflux.cpp)
  * @param[in   ]  lateral_walls whether the xlo, xhi, ylo and yhi faces are walls (zero normal velocity)
  */
 
@@ -77,7 +76,6 @@ void erf_substep_NS (int step, int nrk,
                      const Real l_damp_coef,
                      const Real beta_d,
                      const CFFaceFluxes& cf_fluxes,
-                     MultiFab* mom_reflux_p,
                      const GpuArray<bool,4>& lateral_walls)
 {
     //
@@ -121,6 +119,7 @@ void erf_substep_NS (int step, int nrk,
     Real dzi = dxInv[2];
 
     auto dz_ptr = stretched_dz_d.data();
+    const bool l_stretched = (SolverChoice::mesh_type != MeshType::ConstantDz);
 
     const auto& ba = S_stage_data[IntVars::cons].boxArray();
     const auto& dm = S_stage_data[IntVars::cons].DistributionMap();
@@ -199,19 +198,6 @@ void erf_substep_NS (int step, int nrk,
             lagged_arr(i,j,k) = prev_drho_theta(i,j,k);
         });
 
-        // The acoustic pressure the horizontal momenta see in this substep, gamma R_d pi (rho theta)'',
-        // for the reflux of the pressure impulse on the coarse/fine faces (ERF_MomentumReflux.cpp)
-        if (mom_reflux_p && !(nrk == 0 && step == 0)) {
-            const Array4<Real>&       p_reflux = mom_reflux_p->array(mfi);
-            const Array4<const Real>& pi_arr   = pi_stage.const_array(mfi);
-            const Array4<const Real>& qt_arr   = qt.const_array(mfi);
-            ParallelFor(mfi.tilebox(), [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept
-            {
-                Real q = (l_use_moisture) ? qt_arr(i,j,k) : zero;
-                p_reflux(i,j,k) += dtau * Gamma * R_d * pi_arr(i,j,k,0) * theta_extrap(i,j,k) / (one + q);
-            });
-        }
-
         // NOTE: We must do this here because for step > 0, prev_zmom and cur_zmom both point to the same data,
         //       so by the time we would use prev_zmom to define zflux, it would have already been over-written.
         //
@@ -262,6 +248,15 @@ void erf_substep_NS (int step, int nrk,
         const Array4<const Real>& pi_stage_ca = pi_stage.const_array(mfi);
 
         const Array4<Real>& theta_extrap = extrap.array(mfi);
+
+        // On the x- and y- coarse/fine faces of a fine level, which advances them itself, the
+        // gradient from the first fine cell to the coarse cell outside (ERF_CFFineMomentum.cpp)
+        const bool has_cmp_x = (cf_fluxes.cmp[0] != nullptr);
+        const bool has_cmp_y = (cf_fluxes.cmp[1] != nullptr);
+        const Array4<const Real> cmp_x = (has_cmp_x) ? cf_fluxes.cmp[0]->const_array(mfi) : Array4<const Real>{};
+        const Array4<const Real> cmp_y = (has_cmp_y) ? cf_fluxes.cmp[1]->const_array(mfi) : Array4<const Real>{};
+        const Real cmp_dxi = dxi * cf_fluxes.cmp_fac[0];
+        const Real cmp_dyi = dyi * cf_fluxes.cmp_fac[1];
 
         // Map factors
         const Array4<const Real>& mf_ux = mapfac[MapFacType::u_x]->const_array(mfi);
@@ -315,6 +310,13 @@ void erf_substep_NS (int step, int nrk,
                 // Add (negative) gradient of (rho theta) multiplied by lagged "pi"
                 Real gpx = (l_real_bc && (level==0) && (i==ilo || i==ihi)) ? Real(0.) :
                   (theta_extrap(i,j,k) - theta_extrap(i-1,j,k))*dxi;
+                if (has_cmp_x) {
+                    if (cmp_x(i,j,k,1) > myhalf) {
+                        gpx = (theta_extrap(i,j,k) - cmp_x(i,j,k,0)) * cmp_dxi;
+                    } else if (cmp_x(i,j,k,1) < -myhalf) {
+                        gpx = (cmp_x(i,j,k,0) - theta_extrap(i-1,j,k)) * cmp_dxi;
+                    }
+                }
                 gpx *= mf_ux(i,j,0);
 
                 Real q = (l_use_moisture) ? myhalf * (qt_arr(i,j,k) + qt_arr(i-1,j,k)) : zero;
@@ -337,6 +339,13 @@ void erf_substep_NS (int step, int nrk,
                 // Add (negative) gradient of (rho theta) multiplied by lagged "pi"
                 Real gpy = (l_real_bc && (level==0) && (j==jlo || j==jhi)) ? Real(0.) :
                   (theta_extrap(i,j,k) - theta_extrap(i,j-1,k))*dyi;
+                if (has_cmp_y) {
+                    if (cmp_y(i,j,k,1) > myhalf) {
+                        gpy = (theta_extrap(i,j,k) - cmp_y(i,j,k,0)) * cmp_dyi;
+                    } else if (cmp_y(i,j,k,1) < -myhalf) {
+                        gpy = (cmp_y(i,j,k,0) - theta_extrap(i,j-1,k)) * cmp_dyi;
+                    }
+                }
                 gpy *= mf_vy(i,j,0);
 
                 Real q = (l_use_moisture) ? myhalf * (qt_arr(i,j,k) + qt_arr(i,j-1,k)) : zero;
@@ -356,8 +365,10 @@ void erf_substep_NS (int step, int nrk,
             });
         } // nrk > 0 and/or step > 0
 
-        // On the coarse/fine faces of a fine level, the coarse level's flux over this substep
-        // (CFFaceFluxes) in place of the level's own
+        // On the coarse/fine faces of a fine level under one-way coupling, the coarse level's flux
+        // over this substep (CFFaceFluxes) in place of the level's own.  Under two-way coupling the
+        // fine level advances its x- and y- coarse/fine faces above, with the composite gradient
+        // (CFFaceFluxes::cmp), and only its z-faces take the coarse fluxes (ERF_CFFluxHistory.cpp)
         for (int dir = 0; dir < 2; ++dir) {
             if (!cf_fluxes.tgt[dir]) { continue; }
             const Box& fbx = (dir == 0) ? tbx : tby;
@@ -402,6 +413,10 @@ void erf_substep_NS (int step, int nrk,
 
         Box vbx = mfi.validbox();
         const auto& vbx_hi = ubound(vbx);
+
+        // The flux arrays cover the faces of the tile, so the faces on its high sides are
+        // written by the cells at the high end of the tile, not of the valid box
+        const auto& bx_hi = ubound(bx);
 
         const Array4<Real const>& zmom_src_arr   = zmom_src.const_array(mfi);
 
@@ -478,18 +493,22 @@ void erf_substep_NS (int step, int nrk,
                                                    yflux_lo * (prim(i,j,k,0) + prim(i,j-1,k,0)) ) * dyi * mfsq) * myhalf;
 
             if (l_reflux) {
-                (flx_arr[0])(i,j,k,0) = xflux_lo;
+                // The flux registers take fluxes through the face area h_zeta = dz_ptr[k]/dz, as the
+                // slow fluxes are (ax*rho_u/mf_uy): ERF::post_timestep divides the correction by detJ
+                const Real h_zeta = (l_stretched) ? dz_ptr[k] * dzi : one;
+
+                (flx_arr[0])(i,j,k,0) = xflux_lo * h_zeta;
                 (flx_arr[0])(i,j,k,1) = (flx_arr[0])(i  ,j,k,0) * myhalf * (prim(i,j,k,0) + prim(i-1,j,k,0));
 
-                (flx_arr[1])(i,j,k,0) = yflux_lo;
+                (flx_arr[1])(i,j,k,0) = yflux_lo * h_zeta;
                 (flx_arr[1])(i,j,k,1) = (flx_arr[1])(i,j  ,k,0) * myhalf * (prim(i,j,k,0) + prim(i,j-1,k,0));
 
-                if (i == vbx_hi.x) {
-                    (flx_arr[0])(i+1,j,k,0) = xflux_hi;
+                if (i == bx_hi.x) {
+                    (flx_arr[0])(i+1,j,k,0) = xflux_hi * h_zeta;
                     (flx_arr[0])(i+1,j,k,1) = (flx_arr[0])(i+1,j,k,0) * myhalf * (prim(i,j,k,0) + prim(i+1,j,k,0));
                 }
-                if (j == vbx_hi.y) {
-                    (flx_arr[1])(i,j+1,k,0) = yflux_hi;
+                if (j == bx_hi.y) {
+                    (flx_arr[1])(i,j+1,k,0) = yflux_hi * h_zeta;
                     (flx_arr[1])(i,j+1,k,1) = (flx_arr[1])(i,j+1,k,0) * myhalf * (prim(i,j,k,0) + prim(i,j+1,k,0));
                 }
             }
@@ -718,8 +737,9 @@ void erf_substep_NS (int step, int nrk,
         // We only add to the flux registers in the final RK step
         if (l_reflux) {
             int strt_comp_reflux = 0;
-            // For now we don't reflux (rho theta) because it seems to create issues at c/f boundaries
-            int  num_comp_reflux = 1;
+            // rho and (rho theta); rho is refluxed only where the fine level advances its x- and y-
+            // coarse/fine faces itself (ERF_CFFineMomentum.cpp, ERF::synchronize_with_finer)
+            int  num_comp_reflux = 2;
             if (level < finest_level) {
                 fr_as_crse->CrseAdd(mfi,
                     {{AMREX_D_DECL(&(flux[0]), &(flux[1]), &(flux[2]))}},

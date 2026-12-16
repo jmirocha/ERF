@@ -44,6 +44,12 @@ Problem::Problem (const Real* problo, const Real* probhi)
             problo, probhi, selected_moisture_model);
     }
 
+    m_hit_anelastic_config = erf_hit_anelastic::parse_config();
+    if (m_hit_anelastic_config.active) {
+        init_base_parms(m_hit_anelastic_config.rho_0, m_hit_anelastic_config.theta_0);
+        return;
+    }
+
     ParmParse pp_prob("prob");
     Real rho_0 =   1.0; int found_rho0 = pp_prob.query("rho_0", rho_0);
     Real p_inf        ; int found_p0   = pp_prob.query("p_inf", p_inf);
@@ -59,23 +65,23 @@ Problem::Problem (const Real* problo, const Real* probhi)
 
 AMREX_FORCE_INLINE
 AMREX_GPU_HOST_DEVICE
-Real compute_saturation_pressure (const Real T_b)
+Real compute_saturation_pressure (const Real T_b, const SatMethod sat_method)
 {
-    return erf_esatw(T_b)*Real(100.0);
+    return erf_esatw(T_b, sat_method)*Real(100.0);
 }
 
 AMREX_FORCE_INLINE
 AMREX_GPU_HOST_DEVICE
-Real compute_relative_humidity (bool /*use_empirical*/)
+Real compute_relative_humidity (SatMethod /*sat_method*/)
 {
     return 1.0;
 }
 
 AMREX_FORCE_INLINE
 AMREX_GPU_HOST_DEVICE
-Real vapor_mixing_ratio (const Real p_b, const Real T_b, const Real RH)
+Real vapor_mixing_ratio (const Real p_b, const Real T_b, const Real RH, const SatMethod sat_method)
 {
-    Real p_s = compute_saturation_pressure(T_b);
+    Real p_s = compute_saturation_pressure(T_b, sat_method);
     Real p_v = compute_vapor_pressure(p_s, RH);
     Real q_v = RdoRv*p_v/(p_b - p_v);
     return q_v;
@@ -143,6 +149,9 @@ Problem::init_custom_pert (
     else if (my_prob_name_ci == "taylor-green vortex") {
 #include "Prob/ERF_InitCustomPert_TaylorGreenVortex.H"
     }
+    else if (my_prob_name_ci == "hit_anelastic") {
+        erf_hit_anelastic::init_custom_pert(m_hit_anelastic_config, bx, state_pert, r_hse, geomdata, sc);
+    }
     else if (my_prob_name_ci == "turbulent inflow") {
 #include "Prob/ERF_InitCustomPert_TurbulentInflow.H"
     }
@@ -202,6 +211,9 @@ Problem::init_custom_pert (
     }
     else if  (my_prob_name_ci == "sinusoidalmassflux") {
 #include "Prob/ERF_InitCustomPert_Bomex.H"
+    }
+    else if (my_prob_name_ci == "acoustic energy") {
+#include "Prob/ERF_InitCustomPert_AcousticEnergy.H"
     }
     else if (my_prob_name_ci == "bellforest") {
         // No state perturbation; uniform flow is set in init_custom_pert_vels
@@ -267,6 +279,10 @@ Problem::init_custom_pert_vels (
     else if (my_prob_name_ci == "taylor-green vortex") {
 #include "Prob/ERF_InitCustomPertVels_TaylorGreenVortex.H"
     }
+    else if (my_prob_name_ci == "hit_anelastic") {
+        erf_hit_anelastic::init_custom_pert_vels(
+            m_hit_anelastic_config, xbx, ybx, zbx, x_vel_pert, y_vel_pert, z_vel_pert, geomdata);
+    }
     else if ( (my_prob_name_ci == "terrain - 2d cylinder") ||
               (my_prob_name_ci == "eb square cylinder"   ) ||
               (my_prob_name_ci == "eb poiseuille"        ) ||
@@ -283,6 +299,9 @@ Problem::init_custom_pert_vels (
               (my_prob_name_ci == "flow over schar mountain") ||
               (my_prob_name_ci == "bellforest") ) {
 #include "Prob/ERF_InitCustomPertVels_WitchOfAgnesi.H"
+    }
+    else if (my_prob_name_ci == "acoustic energy") {
+#include "Prob/ERF_InitCustomPertVels_AcousticEnergy.H"
     }
     else if (my_prob_name_ci == "moving terrain") {
 #include "Prob/ERF_InitCustomPertVels_MovingTerrain.H"
@@ -387,6 +406,8 @@ Problem::update_rhotheta_sources (const double& time,
 #include "Prob/ERF_UpdateRhoThetaSources_SDMCongestus3DCold.H"
     } else if  (my_prob_name_ci == "sinusoidalmassflux") {
 #include "Prob/ERF_UpdateRhoThetaSources_SineMassFlux.H"
+    } else if  (my_prob_name_ci == "acoustic energy") {
+#include "Prob/ERF_UpdateRhoThetaSources_AcousticEnergy.H"
     }
 }
 
@@ -436,6 +457,38 @@ Problem::update_rhoqt_sources (const double& time,
 #include "Prob/ERF_UpdateRhoQtSources_SDMCongestus3DCold.H"
     } else if  (my_prob_name_ci == "sinusoidalmassflux") {
 #include "Prob/ERF_UpdateRhoQtSources_SineMassFlux.H"
+    }
+}
+
+void
+Problem::add_custom_scalar_sources (int level,
+                                    const double& /*time*/,
+                                    const amrex::MultiFab& cons_state,
+                                    amrex::MultiFab& cc_src,
+                                    const Geometry& geom)
+{
+    if (m_hit_anelastic_config.active) {
+        erf_hit_anelastic::add_scalar_sources(
+            m_hit_anelastic_config, level, cons_state, cc_src, geom);
+    }
+}
+
+void
+Problem::add_custom_momentum_sources (int level,
+                                      const double& time,
+                                      const amrex::MultiFab& cons_state,
+                                      const amrex::MultiFab& xvel,
+                                      const amrex::MultiFab& yvel,
+                                      const amrex::MultiFab& zvel,
+                                      amrex::MultiFab& xmom_src,
+                                      amrex::MultiFab& ymom_src,
+                                      amrex::MultiFab& zmom_src,
+                                      const Geometry& geom)
+{
+    if (m_hit_anelastic_config.active) {
+        erf_hit_anelastic::add_constant_power_momentum_forcing(
+            m_hit_anelastic_config, m_hit_anelastic_runtime, level, time,
+            cons_state, xvel, yvel, zvel, xmom_src, ymom_src, zmom_src, geom);
     }
 }
 

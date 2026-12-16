@@ -46,6 +46,22 @@ and slip wall on the low and high :math:`y`-faces, and
 Note that no keyword is needed for a periodic boundary, here only the
 specification in ``geometry.is_periodic`` is needed.
 
+A domain may also be periodic in :math:`z` (``geometry.is_periodic = 1 1 1``), for example for
+homogeneous isotropic turbulence.  The vertical momentum, the stresses, the pressure gradient and
+the projection treat the bottom and top :math:`z`-faces as periodic on a flat mesh with uniform
+:math:`\Delta z` (``erf.terrain_type = None``, no grid stretching) without immersed buildings,
+in an anelastic run (``erf.compressibility_type = Anelastic``) or a fully compressible one
+advanced without acoustic substeps (``erf.timestepping_type = RK3_NoSubstepping``).  On such a
+mesh a fully compressible run that is periodic in :math:`z` must use ``RK3_NoSubstepping``: the
+acoustic substeps' implicit vertical solve cannot be periodic, and the run stops at startup
+otherwise.  Any other run that is periodic in :math:`z` (with terrain, a stretched mesh,
+immersed buildings, or pseudo-incompressible) still holds the vertical velocity on the bottom and
+top faces at its initial value, as at a wall.
+
+A domain that is periodic in :math:`z` must not use gravity (``erf.use_gravity = false``): the
+hydrostatic base state falls with height and cannot be periodic, so the run stops at startup
+otherwise.
+
 Each of these types of physical boundary condition has a mapping to a mathematical boundary condition
 for each type; this is summarized in the table below.
 
@@ -84,7 +100,17 @@ ERF-specific boundary type for a specified variable gradient. It is supported fo
 ``slipwall`` and ``noslipwall`` faces and for density on compressible ``slipwall`` faces.
 On a terrain-fitted mesh, a scalar with ``foextrap`` at the bottom or top of the domain diffuses
 nothing through that face: the condition is taken as zero flux along the face normal, which on
-sloping terrain is not the same as a zero vertical gradient. The
+sloping terrain is not the same as a zero vertical gradient.
+On a terrain-fitted mesh with terrain that slopes at a lateral face that extrapolates the state
+-- ``outflow``, ``open``, ``ho_outflow``, and ``inflow_outflow`` where the flow leaves
+(``xlo.type = "Outflow"``, ``xhi.type = "HO_Outflow"``, and so on) -- the ghost cells sit at a
+different height than the cells they are filled from. There the base state of the ghost cells is
+rebuilt at their own height, and the conserved state is extrapolated as a perturbation from it:
+the ghost density is the base density plus the density perturbation of the cells inside, and
+every other conserved variable takes the mixing ratio of the cells inside (for theta and the
+vapor, as a perturbation from theta_0 and qv_0), extrapolated as the face extrapolates: at zero
+order, or linearly on an ``ho_outflow`` face. An atmosphere at rest in hydrostatic balance then
+stays at rest, and a uniform scalar stays uniform. The
 ``surface_layer`` condition is an ERF-specific
 boundary type that employs the above set of boundary conditions but also directly specifies the
 subgrid scale diffusive fluxes; see :ref:`sec:surface_layer` for more information.
@@ -185,9 +211,13 @@ On a terrain-fitted mesh the ground along an inflow face need not be level.
 ``<face>.inflow_profile`` imposes a vertical profile of the wind, and of theta
 and tke where given, as a function of the height above the local ground: every
 boundary cell takes the profile at its own height above the terrain beneath it.
+Theta and tke are taken at the height of the face point of their cell row, since the
+ghost cell holds the value on the face (the diffusion at an open face takes it as the
+face value); the normal velocity is set on the face itself.
 The inflow therefore follows the terrain along the face and the terrain stays on
 the boundary, as WindNinja's inlets do; ``dirichlet_file`` instead holds one
-value per grid level along the whole face. The option applies to ``inflow`` and
+value per grid level along the whole face, at the heights of the flat grid, and
+ERF stops if the terrain moves the face's levels off those heights. The option applies to ``inflow`` and
 ``inflow_outflow`` faces; on an ``inflow_outflow`` face only the cells where the
 flow enters take the profile. Density is ``<face>.density`` when that is given
 and is otherwise extrapolated from the interior; theta and tke are converted to

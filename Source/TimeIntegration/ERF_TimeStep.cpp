@@ -86,7 +86,7 @@ ERF::timeStep (int lev, double time, int /*iteration*/)
                                                  mapfac[lev],
                                                  z_phys_cc[lev], z_phys_nd[lev],
                                                  vars_new[lev][Vars::xvel], vars_new[lev][Vars::yvel], vars_new[lev][Vars::cons],
-                                                 r_hse, area_vec, geom[lev], use_moist, use_theta_m_bdy, solverChoice.rebalance_wrf_input, domain_bcs_type,
+                                                 r_hse, area_vec, geom[lev], use_moist, use_theta_m_bdy, domain_bcs_type,
                                                  real_width, bdy_time_interval, is_anelastic);
                 }
             } // use_erfbdy
@@ -164,7 +164,15 @@ ERF::timeStep (int lev, double time, int /*iteration*/)
                            {&S_new, &rU_new[lev], &rV_new[lev], &rW_new[lev]});
     }
 
-    if (regrid_int > 0)  // We may need to regrid
+    // We may need to regrid: every regrid_int steps, or when a nest read from an init file
+    //     reaches its start time, which ErrorEst compares with t_new (= time here) as well.
+    //     The second needs no regrid_int, so a nest that starts after the run does not
+    //     force a regrid on every step. It regrids from level 0, at the start of a coarse step,
+    //     as the gridding at the start of the run does: a regrid from the nest's parent
+    //     could only clip the nest to fit inside the parent's grids.
+    const bool nest_due = (lev == 0) && (lev < max_level) && any_nest_start_due(t_new[lev]);
+
+    if (regrid_int > 0 || nest_due)
     {
         // help keep track of whether a level was already regridded
         // from a coarser level call to regrid
@@ -175,7 +183,9 @@ ERF::timeStep (int lev, double time, int /*iteration*/)
         // it was taken care of during a coarser regrid
         if (lev < max_level)
         {
-            if ( (istep[lev] % regrid_int == 0) && (istep[lev] > last_regrid_step[lev]) )
+            const bool periodic_regrid = (regrid_int > 0) && (istep[lev] % regrid_int == 0) &&
+                                         (istep[lev] > last_regrid_step[lev]);
+            if (periodic_regrid || nest_due)
             {
                 // regrid could add newly refine levels (if finest_level < max_level)
                 // so we save the previous finest level index
@@ -206,7 +216,48 @@ ERF::timeStep (int lev, double time, int /*iteration*/)
                 }
 #endif
 
+                // IBSEB faces index the current boxes and carry prognostic skin/slab
+                // temperatures. Save their compact keyed state before AMR replaces
+                // any boxes; rebuild the geometry only when the hierarchy changes.
+                // This collective snapshot is also taken when regrid() ultimately leaves
+                // the grids unchanged. The current regrid callbacks leave m_ibseb intact,
+                // so the capture could be deferred until a change is detected if profiling
+                // shows this conservative, pre-regrid snapshot to be significant.
+                std::vector<IBFaceSet::RegridState> ibseb_old_state;
+                Vector<BoxArray> ibseb_old_grids;
+                Vector<Vector<int>> ibseb_old_pmap;
+                if (ibseb_params.enable) {
+                    ibseb_old_state.reserve(old_finest + 1);
+                    ibseb_old_grids.reserve(old_finest + 1);
+                    ibseb_old_pmap.reserve(old_finest + 1);
+                    for (int k = 0; k <= old_finest; ++k) {
+                        AMREX_ALWAYS_ASSERT(m_ibseb[k]);
+                        ibseb_old_state.push_back(m_ibseb[k]->capture_regrid_state());
+                        ibseb_old_grids.push_back(grids[k]);
+                        ibseb_old_pmap.push_back(dmap[k].ProcessorMap());
+                    }
+                }
+
                 regrid(lev, static_cast<Real>(time));
+
+                // A nest whose parent this regrid has just made can only be tagged now that
+                //    the parent exists: regrid again while that adds a level
+                if (nest_due) {
+                    int made_finest = old_finest;
+                    while (finest_level > made_finest && any_nest_start_due(t_new[lev])) {
+                        made_finest = finest_level;
+                        regrid(lev, static_cast<Real>(time));
+                    }
+                }
+
+                if (ibseb_params.enable) {
+                    bool changed = (finest_level != old_finest);
+                    for (int k = 0; !changed && k <= finest_level; ++k) {
+                        changed = (grids[k] != ibseb_old_grids[k] ||
+                                   dmap[k].ProcessorMap() != ibseb_old_pmap[k]);
+                    }
+                    if (changed) { ibseb_rebuild_after_regrid(ibseb_old_state); }
+                }
 
 #ifdef ERF_USE_PARTICLES
                 if (Microphysics::modelType(solverChoice.moisture_type) == MoistureModelType::Lagrangian) {
@@ -247,6 +298,12 @@ ERF::timeStep (int lev, double time, int /*iteration*/)
                 }
 #endif
 
+                // A regrid makes the finer levels' surface layer again without the fields an
+                //    ocean coupler supplies on level 0: hand them over again. The regrid
+                //    leaves levels lev and below as they were
+                FillCoupledCurrentOnFinerLevels(lev+1);
+                FillCoupledSSTOnFinerLevels(lev+1);
+
                 // mark that we have regridded this level already
                 for (int k = lev; k <= finest_level; ++k) {
                     last_regrid_step[k] = istep[k];
@@ -261,10 +318,10 @@ ERF::timeStep (int lev, double time, int /*iteration*/)
                 // lowered fixed dt applies from the next coarse step
                 CheckFixedDtCFLLimitAfterRegrid(lev);
 
-                // A regridded level over steep terrain may need the variable beta_s before
+                // A regridded level over steep terrain may need a larger beta_s before
                 // its first substep, not at the next ComputeDt
                 for (int k = lev+1; k <= finest_level; ++k) {
-                    CheckVariableBetaS(k);
+                    CheckBetaSStability(k);
                 }
 
                 // The terrain under each regridded level has moved with its
@@ -287,6 +344,10 @@ ERF::timeStep (int lev, double time, int /*iteration*/)
     // finer level's clock cannot drift away from its parent's over many steps.
     t_old[lev] = time;
     t_new[lev] = time + dt[lev];
+    // With erf.radiation.seb_leaf_area_index_follows_date, the leaf area index of the
+    // level at the start of its step (a no-op otherwise); a level a regrid has just made
+    // has had no step yet.
+    force_restore_land.set_model_time(lev, start_time + t_old[lev]);
 
     if (Verbose()) {
         amrex::Print() << "[Level " << lev << " step " << istep[lev]+1 << "] ";
@@ -294,16 +355,6 @@ ERF::timeStep (int lev, double time, int /*iteration*/)
                        << "ADVANCE from elapsed time = " << t_old[lev] << " to " << t_new[lev]
                        << " with dt = " << dt[lev] << std::endl;
     }
-
-#ifdef ERF_USE_WW3_COUPLING
-    amrex::Print() <<  " About to call send_to_ww3 from ERF_Timestep" << std::endl;
-    send_to_ww3(lev);
-    amrex::Print() <<  " About to call read_waves from ERF_Timestep"  << std::endl;
-    read_waves(lev);
-    //send_to_ww3(lev);
-    //read_waves(lev);
-    //send_to_ww3(lev);
-#endif
 
     // Start each SBM coarse/fine register interval before the coarse step.
     // It remains pending until the coarse advance and every fine substep are
@@ -320,6 +371,8 @@ ERF::timeStep (int lev, double time, int /*iteration*/)
 
     // Advance a single level for a single time step
     Advance(lev, time, dt[lev], istep[lev], nsubsteps[lev]);
+    // ... and at its end, the value the next step takes, which the outputs show.
+    force_restore_land.set_model_time(lev, start_time + t_new[lev]);
 
     if (sbm_state_manager) {
         std::string diagnostic;
@@ -349,6 +402,17 @@ ERF::timeStep (int lev, double time, int /*iteration*/)
         // The finer level has now reached this level's new time; make the two agree
         // exactly rather than to within the roundoff of summing its substeps.
         t_new[lev+1] = t_new[lev];
+        // ... and the finer levels' leaf area index takes that time too (no round-off
+        // between the levels' model dates).
+        for (int flev = lev + 1; flev <= finest_level; ++flev) {
+            force_restore_land.set_model_time(flev, start_time + t_new[lev]);
+        }
+
+        // Two-way coupling: the finer level onto this one, before this level's next step resets
+        // the flux register of their interface.  Level 0 is synchronized in post_timestep.
+        if (solverChoice.coupling_type == CouplingType::TwoWay && lev > 0) {
+            synchronize_with_finer(lev);
+        }
 #ifdef ERF_USE_FIRE
         // A fire on a finer level has reached this time too; its fields take the same time
         if (m_fire_coupler && m_fire_coupler->level() > lev) {

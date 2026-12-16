@@ -1,7 +1,8 @@
 #include "ERF_Derive.H"
 #include "ERF_Constants.H"
 #include "ERF_EOS.H"
-#include "ERF_MicrophysicsUtils.H"
+#include "ERF_SaturationUtils.H"
+#include "ERF_DataStruct.H"
 #include "ERF_StormDiagnostics.H"
 #include "ERF_IndexDefines.H"
 
@@ -186,20 +187,20 @@ mucape_lcl_temperature (Real T, Real Td)
 
 AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
 Real
-mucape_qsat (Real T, Real p_pa)
+mucape_qsat (Real T, Real p_pa, SatMethod sat_method)
 {
     Real qsat = Real(0);
-    erf_qsatw(T, amrex::max(p_pa, mucape_min_pressure_pa()) * Real(0.01), qsat);
+    erf_qsatw(T, amrex::max(p_pa, mucape_min_pressure_pa()) * Real(0.01), qsat, sat_method);
     return amrex::max(qsat, Real(0));
 }
 
 AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
 Real
-mucape_saturated_dTdp (Real T, Real p_pa)
+mucape_saturated_dTdp (Real T, Real p_pa, SatMethod sat_method)
 {
     Real p_safe = amrex::max(p_pa, mucape_min_pressure_pa());
     Real T_safe = amrex::max(T, mucape_min_temperature());
-    Real qsat = mucape_qsat(T_safe, p_safe);
+    Real qsat = mucape_qsat(T_safe, p_safe, sat_method);
     Real num = R_d * T_safe * (one + epsv * qsat) *
                (Real(1) + L_v * qsat / (R_d * T_safe));
     Real denom = p_safe * (Cp_d + (L_v * L_v * qsat * RdoRv) / (R_d * T_safe * T_safe));
@@ -208,7 +209,8 @@ mucape_saturated_dTdp (Real T, Real p_pa)
 
 AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
 Real
-mucape_integrate_saturated_temperature (Real T_start, Real p_start, Real p_target)
+mucape_integrate_saturated_temperature (Real T_start, Real p_start, Real p_target,
+                                        SatMethod sat_method)
 {
     if (p_target >= p_start) {
         return T_start;
@@ -221,10 +223,10 @@ mucape_integrate_saturated_temperature (Real T_start, Real p_start, Real p_targe
     Real dp = (p_target - p_start) / nsub;
 
     for (int n = 0; n < nsub; ++n) {
-        Real dTdp_1 = mucape_saturated_dTdp(T, p);
+        Real dTdp_1 = mucape_saturated_dTdp(T, p, sat_method);
         Real p_next = p + dp;
         Real T_pred = amrex::max(mucape_min_temperature(), T + dTdp_1 * dp);
-        Real dTdp_2 = mucape_saturated_dTdp(T_pred, p_next);
+        Real dTdp_2 = mucape_saturated_dTdp(T_pred, p_next, sat_method);
         T = amrex::max(mucape_min_temperature(), T + myhalf * (dTdp_1 + dTdp_2) * dp);
         p = p_next;
     }
@@ -802,6 +804,45 @@ erf_dervortstretching ( const Box& bx,
 }
 
 void
+erf_derlatconv ( const Box& bx,
+                 FArrayBox& derfab,
+                 int dcomp,
+                 int /*ncomp*/,
+                 const FArrayBox& datfab,
+                 const FArrayBox& zcc_fab,
+                 const Geometry& geomdata,
+                 Real /*time*/,
+                 const int* /*bcrec*/,
+                 const int /*level*/,
+                 const FArrayBox* mfx_fab,
+                 const FArrayBox* mfy_fab)
+{
+    AMREX_ALWAYS_ASSERT(dcomp == 0);
+
+    auto const dat = datfab.array();  // cell-centered velocity
+    auto dfab      = derfab.array();  // cell-centered lateral convergence
+    auto z_arr     = zcc_fab.array(); // cell-centered height z
+    auto mfx       = mf_array(mfx_fab);
+    auto mfy       = mf_array(mfy_fab);
+
+    const Real two_dx = two * geomdata.CellSize(0);
+    const Real two_dy = two * geomdata.CellSize(1);
+
+    ParallelFor(bx, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept
+    {
+        // Horizontal divergence at constant height, with the map factors as in cc_vort_z:
+        //    m_x m_y [ d(u/m_y)/dxi + d(v/m_x)/deta ]
+        Real div_h = dxi_at_z (i,j,k,0,dat,z_arr,mfy,two_dx)   // d(u/m_y)/dxi
+                   + deta_at_z(i,j,k,1,dat,z_arr,mfx,two_dy);  // d(v/m_x)/deta
+        if (mfx) { div_h *= mfx(i,j,0); }
+        if (mfy) { div_h *= mfy(i,j,0); }
+
+        // Lateral convergence -(du/dx + dv/dy)
+        dfab(i,j,k,dcomp) = -div_h;
+    });
+}
+
+void
 erf_derhelicity ( const Box& bx,
                   FArrayBox& derfab,
                   int dcomp,
@@ -949,6 +990,7 @@ erf_dermucape ( const Box& bx,
     b2d.setSmall(2,0);
     b2d.setBig(2,0);
 
+    const SatMethod sat_method = SolverChoice::saturation_method;
     ParallelFor(b2d, [=]
                 AMREX_GPU_DEVICE(int i, int j, int) noexcept
     {
@@ -1021,12 +1063,12 @@ erf_dermucape ( const Box& bx,
                             }
 
                             if (p_env < p_sat_prev) {
-                                T_sat_prev = mucape_integrate_saturated_temperature(T_sat_prev, p_sat_prev, p_env);
+                                T_sat_prev = mucape_integrate_saturated_temperature(T_sat_prev, p_sat_prev, p_env, sat_method);
                                 p_sat_prev = p_env;
                             }
 
                             T_parcel  = T_sat_prev;
-                            qv_parcel = mucape_qsat(T_parcel, p_env);
+                            qv_parcel = mucape_qsat(T_parcel, p_env, sat_method);
                         }
 
                         Real Tv_parcel = mucape_virtual_temperature(T_parcel, qv_parcel);

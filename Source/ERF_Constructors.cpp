@@ -226,7 +226,9 @@ void validate_sbm_m3_advection (const SolverChoice& choice,
         std::string reason;
         if (!erf_sbm::validate_particle_mixing_host(mixing, choice.turbChoice,
                                                     choice.diffChoice.molec_diff_type,
-                                                    choice.mesh_type, reason)) {
+                                                    choice.mesh_type,
+                                                    choice.sbm_particle_mixing_terrain_qualification,
+                                                    reason)) {
             amrex::Abort(reason);
         }
     }
@@ -408,6 +410,12 @@ ERF::ERF_shared ()
     qheating_rates.resize(nlevs_max);
     rad_fluxes.resize(nlevs_max);
     two_stream_rad.resize(nlevs_max);
+    force_restore_land.resize(nlevs_max, solverChoice.radChoice);
+    two_stream_rad.attach_land(&force_restore_land);
+    // The soil categories of a level, for the heat capacity from the soil
+    // (erf.radiation.seb_heat_capacity_from_soil_water with seb_soil_type_from_file).
+    force_restore_land.set_type_maps_source([this] (int l) { return seb_type_maps(l); });
+    rrtmgp_land.resize(nlevs_max, force_restore_land, solverChoice.radChoice);
 
     // NOTE: size lsm before readparams (chooses the model at all levels)
     lsm.ReSize(nlevs_max);
@@ -458,11 +466,21 @@ ERF::ERF_shared ()
             const auto mixing = sbm_particle_mixing(solverChoice);
             erf_auxiliary::DiffusionMesh mixing_mesh = erf_auxiliary::DiffusionMesh::ConstantDz;
             std::string reason;
+            const bool terrain_qualification =
+                solverChoice.sbm_particle_mixing_terrain_qualification;
             if (mixing.policy != erf_sbm::ParticleMixingPolicy::None &&
-                !erf_sbm::particle_mixing_mesh(solverChoice.mesh_type, mixing_mesh, reason)) {
+                !erf_sbm::particle_mixing_mesh(solverChoice.mesh_type, mixing_mesh, reason,
+                                               terrain_qualification)) {
                 amrex::Abort(reason);
             }
-            sbm_transport->set_particle_mixing(mixing, mixing_mesh);
+            sbm_transport->set_particle_mixing(mixing, mixing_mesh,
+                                               {terrain_qualification, true});
+            if (mixing.policy != erf_sbm::ParticleMixingPolicy::None &&
+                mixing_mesh == erf_auxiliary::DiffusionMesh::VariableDz) {
+                amrex::Print() << "WARNING: SBM particle mixing on a terrain-fitted mesh is "
+                                  "enabled for qualification only "
+                                  "(erf.sbm_particle_mixing_terrain_qualification)\n";
+            }
             if (mixing.policy != erf_sbm::ParticleMixingPolicy::None) {
                 amrex::Print() << "SBM particle mixing: " << mixing.identity() << "\n";
             }
@@ -508,10 +526,21 @@ ERF::ERF_shared ()
         }
     }
 
+    mynnedmf_state.resize(nlevs_max);
+    for (int lev = 0; lev <= max_level; ++lev) {
+        if (solverChoice.turbChoice[lev].pbl_type == PBLType::MYNNEDMF) {
+            mynnedmf_state[lev] = std::make_unique<mynnedmf::MYNNEDMFState>(lev, SolverChoice::saturation_method);
+            // Top-down mixing is driven by the radiative cooling; without radiation it would do nothing
+            if (mynnedmf_state[lev]->options().topdown > 0 && solverChoice.rad_type == RadiationType::None) {
+                Abort("erf.mynnedmf.topdown = 1 needs a radiation model (erf.radiation_model)");
+            }
+        }
+    }
+
     rad.resize(nlevs_max);
     for (int lev = 0; lev <= max_level; ++lev) {
         if (solverChoice.rad_type == RadiationType::RRTMGP) {
-#ifdef ERF_USE_RRTMGP
+#ifdef ERF_USE_NETCDF
             rad[lev] = std::make_unique<Radiation>(lev, solverChoice);
             // pass radiation datalog frequency to model - RRTMGP needs to know when to save data for profiles
             rad[lev]->setDataLogFrequency(rad_datalog_int);
@@ -662,6 +691,7 @@ ERF::ERF_shared ()
 
     // Used in the fast substepping only
     lagged_delta_rt.resize(nlevs_max);
+    mp_heating.resize(nlevs_max);
     avg_xmom.resize(nlevs_max);
     avg_ymom.resize(nlevs_max);
     avg_zmom.resize(nlevs_max);
@@ -720,6 +750,7 @@ ERF::ERF_shared ()
     sst_lev.resize(nlevs_max);
     tsk_lev.resize(nlevs_max);
     lmask_lev.resize(nlevs_max);
+    underlying_lmask_lev.resize(nlevs_max);
 
     // Land and soil grid type and urban fractions
     land_type_lev.resize(nlevs_max);
@@ -790,21 +821,9 @@ ERF::ERF_shared ()
     base_state.resize(nlevs_max);
     base_state_new.resize(nlevs_max);
 
-    // Wave coupling data
+    // Wave coupling data, allocated only when a driver supplies it
     Hwave.resize(nlevs_max);
     Lwave.resize(nlevs_max);
-    for (int lev = 0; lev < max_level; ++lev)
-    {
-        Hwave[lev] = nullptr;
-        Lwave[lev] = nullptr;
-    }
-    Hwave_onegrid.resize(nlevs_max);
-    Lwave_onegrid.resize(nlevs_max);
-    for (int lev = 0; lev < max_level; ++lev)
-    {
-        Hwave_onegrid[lev] = nullptr;
-        Lwave_onegrid[lev] = nullptr;
-    }
 
     // Theta prim for MOST
     Theta_prim.resize(nlevs_max);
@@ -864,6 +883,9 @@ ERF::ERF_shared ()
 
     // We will create each of these in MakeNewLevelFromScratch
     eb.resize(max_level+1);
+    eb_index_space.resize(max_level+1, nullptr);
+    mapped_building_roof.resize(max_level+1);
+    immersed_building_heights.resize(max_level+1);
     for (int lev = 0; lev < max_level + 1; lev++){
         eb[lev] = std::make_unique<eb_>();
     }

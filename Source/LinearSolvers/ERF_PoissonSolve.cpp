@@ -307,10 +307,52 @@ void ERF::project_momenta (int lev, double l_time, double l_dt_d, Vector<MultiFa
     // If at lev > 0 we must first fill the momenta at the c/f interface with interpolated coarse values
     //
     if (lev > 0) {
+        // The coarse/fine fill below also sets the fine faces that lie on a non-periodic domain
+        // face (its band is built from the complement of the fine grids, which includes the cells
+        // outside the domain).  On an inflow face the normal momentum is a boundary condition, not
+        // a coarse/fine value: the projection keeps it (homogeneous Neumann for phi) and every
+        // other fill puts the boundary value back, so the momentum the projection balances must be
+        // that value too.  Keep it across the fill.
+        // (x faces: dir 0, y faces: dir 1; domain_bc_type holds the low faces in 0-2, the high ones in 3-5)
+        const Box& domain = Geom(lev).Domain();
+        Array<MultiFab,2> mom_bc;
+        Array<Array<bool,2>,2> is_inflow; // [dir][side], side 0 low, 1 high
+        Array<bool,2> has_inflow;
+        for (int dir = 0; dir < 2; ++dir) {
+            is_inflow[dir][0] = (domain_bc_type[dir  ] == "Inflow");
+            is_inflow[dir][1] = (domain_bc_type[dir+3] == "Inflow");
+            has_inflow[dir] = (is_inflow[dir][0] || is_inflow[dir][1]);
+            if (has_inflow[dir]) {
+                const MultiFab& mom = mom_mf[IntVars::xmom+dir];
+                mom_bc[dir].define(mom.boxArray(), mom.DistributionMap(), 1, 0);
+                MultiFab::Copy(mom_bc[dir], mom, 0, 0, 1, 0);
+            }
+        }
+
         set_cf_fill_options(lev, true);
         FillSetHorizontalMomentaCF(lev, l_time, mom_mf[IntVars::xmom], mom_mf[IntVars::ymom]);
         FillSetZMomentumCF(lev, l_time, mom_mf[IntVars::zmom]);
         set_cf_fill_options(lev, false);
+
+        for (int dir = 0; dir < 2; ++dir) {
+            if (!has_inflow[dir]) { continue; }
+            // The index of the domain face on each side
+            const Array<int,2> dom_face = {domain.smallEnd(dir), domain.bigEnd(dir)+1};
+            for (MFIter mfi(mom_mf[IntVars::xmom+dir]); mfi.isValid(); ++mfi) {
+                const Box& vbx = mfi.validbox();
+                const Array4<Real>& mom_arr = mom_mf[IntVars::xmom+dir].array(mfi);
+                const Array4<const Real>& bc_arr = mom_bc[dir].const_array(mfi);
+                for (int side = 0; side < 2; ++side) {
+                    // The index of the box's own face on that side
+                    const int box_face = (side == 0) ? vbx.smallEnd(dir) : vbx.bigEnd(dir);
+                    if (is_inflow[dir][side] && box_face == dom_face[side]) {
+                        ParallelFor(makeSlab(vbx,dir,dom_face[side]), [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept {
+                            mom_arr(i,j,k) = bc_arr(i,j,k);
+                        });
+                    }
+                }
+            }
+        }
     }
 
     // Make sure the solver only sees the levels over which we are solving
@@ -399,6 +441,9 @@ void ERF::project_momenta (int lev, double l_time, double l_dt_d, Vector<MultiFa
         mom_mf[IntVars::xmom].FillBoundary(IntVect(0,0,1), geom[lev].periodicity());
         mom_mf[IntVars::ymom].FillBoundary(IntVect(0,0,1), geom[lev].periodicity());
 
+#ifdef _OPENMP
+#pragma omp parallel if (amrex::Gpu::notInLaunchRegion())
+#endif
         for ( MFIter mfi(rhs_lev,TilingIfNotGPU()); mfi.isValid(); ++mfi)
         {
             const Array4<Real const>& rho0u_arr = mom_mf[IntVars::xmom].const_array(mfi);
@@ -1223,7 +1268,11 @@ void ERF::project_momenta (int lev, double l_time, double l_dt_d, Vector<MultiFa
                 amrex::Abort("The projection on a terrain-fitted mesh: two refined regions of level " + std::to_string(lev) +
                              " meet across the periodic boundary, which is not supported; keep the refinement on one side of it");
             } else if (flat_terrain_solve || solverChoice.terrain_poisson_solver != TerrainPoissonSolver::gmres_fft) {
-                // amrex::MLTerrainPoisson, multigrid alone or under GMRES; no FFT needed
+                // amrex::MLTerrainPoisson, multigrid alone or under GMRES; no FFT needed.
+                // Its z-face slope terms have no m_x^2, m_y^2 (TerrainPoisson's do, see
+                // terrpoisson_flux_z): the divergence is removed all the same, but on sloping
+                // terrain with map factors other than one the w correction differs from
+                // (1/h_zeta) d(phi)/d(zeta) by (m^2 - 1) times the slope terms
                 if (!boxes_make_rectangle) {
                     amrex::Abort("erf.terrain_poisson_solver = mlmg or gmres_mlmg needs the boxes of each "
                                  "region of a level to make a rectangle");
@@ -1237,7 +1286,8 @@ void ERF::project_momenta (int lev, double l_time, double l_dt_d, Vector<MultiFa
                 if (!boxes_make_rectangle) {
                     amrex::Abort("FFT preconditioner for GMRES won't work unless the union of boxes is rectangular");
                 } else {
-                    solve_with_gmres(lev, my_region, rhs_sub[0], phi_sub[0], fluxes_sub[0], ax_sub, ay_sub, az_sub, dJ_sub, znd_sub);
+                    solve_with_gmres(lev, my_region, rhs_sub[0], phi_sub[0], fluxes_sub[0], ax_sub, ay_sub, az_sub, dJ_sub, znd_sub,
+                                     mfux_sub, mfvy_sub);
                 }
 #else
                 amrex::Abort("Rebuild with USE_FFT = TRUE so you can use the FFT preconditioner for GMRES, "
@@ -1431,6 +1481,9 @@ void ERF::project_momenta (int lev, double l_time, double l_dt_d, Vector<MultiFa
         mom_mf[IntVars::xmom].FillBoundary(IntVect(0,0,1), geom[lev].periodicity());
         mom_mf[IntVars::ymom].FillBoundary(IntVect(0,0,1), geom[lev].periodicity());
 
+#ifdef _OPENMP
+#pragma omp parallel if (amrex::Gpu::notInLaunchRegion())
+#endif
         for (MFIter mfi(mom_mf[Vars::cons],TilingIfNotGPU()); mfi.isValid(); ++mfi)
         {
              Box tbz = mfi.nodaltilebox(2);

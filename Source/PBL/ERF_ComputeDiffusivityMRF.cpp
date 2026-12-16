@@ -580,6 +580,7 @@ Real fire_kbfs_max      = Real(0);
         // WRF reference (module_bl_mrf.F lines 857-880):
         // https://github.com/wrf-model/WRF/blob/master/phys/module_bl_mrf.F#L857-L880
         //
+        const SatMethod sat_method = SolverChoice::saturation_method;
         ParallelFor(xybx_work, [=,zero_d=zero] AMREX_GPU_DEVICE(int i, int j, int) noexcept
         {
             const int  ksrf = ksurf_arr(i, j, 0);   // local surface: first fluid cell of the column
@@ -665,7 +666,7 @@ Real fire_kbfs_max      = Real(0);
                                                   cell_data(i, j, ksrf, RhoTheta_comp), qv_klo);
                     Real p_klo = getPgivenRTh(cell_data(i, j, ksrf, RhoTheta_comp), qv_klo) * Real(0.01);
                     Real qsat_klo = zero_d;
-                    erf_qsatw(T_klo, p_klo, qsat_klo);
+                    erf_qsatw(T_klo, p_klo, qsat_klo, sat_method);
                     Real rh_klo = (qsat_klo > Real(1.0e-10)) ? (qv_klo / qsat_klo) : Real(0);
                     if (rh_klo > Real(0.95)) {
                         Real rh_scaling = amrex::max(zero_d, (Real(1) - rh_klo) / Real(0.05));
@@ -939,7 +940,7 @@ Real fire_kbfs_max      = Real(0);
                                                   cell_data(i, j, ksrf, RhoTheta_comp), qv_klo);
                     Real p_klo = getPgivenRTh(cell_data(i, j, ksrf, RhoTheta_comp), qv_klo) * Real(0.01);
                     Real qsat_klo = Real(0);
-                    erf_qsatw(T_klo, p_klo, qsat_klo);
+                    erf_qsatw(T_klo, p_klo, qsat_klo, sat_method);
                     Real rh_klo = (qsat_klo > Real(1.0e-10)) ? (qv_klo / qsat_klo) : Real(0);
                     if (rh_klo > Real(0.95)) {
                         Real rh_scaling = amrex::max(Real(0), (Real(1) - rh_klo) / Real(0.05));
@@ -1322,16 +1323,12 @@ Real fire_kbfs_max      = Real(0);
             // divided by the PBL height, NOT as a raw physical gradient needing
             // an extra 1/dz scaling downstream.
             //
-            // The implicit solver (ERF_ImplicitDiff_T.cpp, ImplicitDiffForStateLU_T)
-            // multiplies this stored value by `Fact = implicit_fac * dt * dz_inv`
-            // and `rhoAlpha / met_h_zeta` ONLY — it must NOT apply an additional
-            // dz_inv factor. `Fact` already carries the single grid-spacing
-            // factor needed to convert the countergradient correction into a
-            // flux-divergence contribution consistent with the K*d(phi)/dz terms
-            // it is being added alongside. Adding a second dz_inv
-            // double-counts the grid spacing and is
-            // dimensionally incorrect — do NOT "fix" this by inserting dz_inv
-            // into the RHS_a += Fact * gam_hi/lo terms in ERF_ImplicitDiff_T.cpp.
+            // Explicit vertical scalar diffusion (AddScalarCountergradientVerticalFlux)
+            // multiplies this stored value by rhoAlpha ONLY, and the outer flux
+            // divergence applies the single grid-spacing factor needed to convert
+            // the countergradient flux into a tendency consistent with the K*d(phi)/dz
+            // terms it is added alongside. Adding a second dz_inv double-counts
+            // the grid spacing and is dimensionally incorrect.
             if (k < pbli_extent) {
                 K_turb(i, j, k, EddyDiff::HGAMT_v) = hgamt_arr(i, j, 0);
                 K_turb(i, j, k, EddyDiff::HGAMQ_v) = hgamq_arr(i, j, 0);

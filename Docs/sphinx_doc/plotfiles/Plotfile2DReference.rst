@@ -56,6 +56,11 @@ configuration and runtime details that cannot be inferred from metadata alone.
      - ``m``
      - ``AlwaysAvailable``
      - Surface elevation
+   * - ``building_heights``
+     - ``Geometry``
+     - ``m``
+     - ``FillMinus999WhenUnavailable``
+     - Resolved immersed-building height above local ground
    * - ``landmask``
      - ``Geometry``
      - ``1``
@@ -151,11 +156,26 @@ configuration and runtime details that cannot be inferred from metadata alone.
      - ``1``
      - ``FillMinus999WhenUnavailable``
      - Direct sunlight blocked by terrain or by a midpoint sun below the cutoff when averaged cosine exceeds it (1 blocked, 0 otherwise)
+   * - ``building_shadow``
+     - ``Radiation``
+     - ``1``
+     - ``FillMinus999WhenUnavailable``
+     - Direct sunlight blocked by resolved immersed buildings or by a midpoint sun below the cutoff when averaged cosine exceeds it (1 blocked, 0 otherwise)
    * - ``terrain_direct_factor``
      - ``Radiation``
      - ``1``
      - ``FillMinus999WhenUnavailable``
-     - Terrain correction factor for direct shortwave
+     - Terrain-shadow and slope correction factor for direct shortwave
+   * - ``building_direct_factor``
+     - ``Radiation``
+     - ``1``
+     - ``FillMinus999WhenUnavailable``
+     - Immersed-building correction factor for direct shortwave
+   * - ``surface_direct_factor``
+     - ``Radiation``
+     - ``1``
+     - ``FillMinus999WhenUnavailable``
+     - Combined terrain/slope and immersed-building correction factor for direct shortwave delivered to the land model
    * - ``terrain_incidence``
      - ``Radiation``
      - ``1``
@@ -165,12 +185,22 @@ configuration and runtime details that cannot be inferred from metadata alone.
      - ``Radiation``
      - ``W/m^2``
      - ``FillMinus999WhenUnavailable``
-     - Surface downwelling shortwave before terrain correction
+     - Surface downwelling shortwave before terrain/slope or immersed-building correction
    * - ``terrain_sw_flux_dn``
      - ``Radiation``
      - ``W/m^2``
      - ``FillMinus999WhenUnavailable``
-     - Surface downwelling shortwave after terrain correction
+     - Surface downwelling shortwave after terrain-shadow and slope correction only
+   * - ``building_sw_flux_dn``
+     - ``Radiation``
+     - ``W/m^2``
+     - ``FillMinus999WhenUnavailable``
+     - Surface downwelling shortwave after immersed-building correction only
+   * - ``surface_sw_flux_dn``
+     - ``Radiation``
+     - ``W/m^2``
+     - ``FillMinus999WhenUnavailable``
+     - Surface downwelling shortwave after combined terrain/slope and immersed-building correction, delivered to the land model
    * - ``seb_t_sfc``
      - ``Radiation``
      - ``K``
@@ -191,6 +221,31 @@ configuration and runtime details that cannot be inferred from metadata alone.
      - ``W/m^2``
      - ``FillMinus999WhenUnavailable``
      - Latent heat flux in the two-stream simplified surface energy balance
+   * - ``seb_ground_heat_flux``
+     - ``Radiation``
+     - ``W/m^2``
+     - ``FillMinus999WhenUnavailable``
+     - Heat the surface energy balance passed to the ground at its last update, positive into the ground: the heat the force-restore update conducted into the deep soil, C_s (2 pi / tau) (T_s - T_deep) (with erf.radiation.seb_heat_capacity_from_soil_water, C_s is the column's from its soil water, seb_surface_heat_capacity of the plotfile one step earlier; with erf.radiation.seb_snow_ageing_enable, the heat capacity of the surface with its snow), added to the balance's ground heat flux term
+   * - ``seb_surface_heat_capacity``
+     - ``Radiation``
+     - ``J/m^2/K``
+     - ``FillMinus999WhenUnavailable``
+     - Surface heat capacity the two-stream force-restore balance takes in its next step, per column: with erf.radiation.seb_heat_capacity_from_soil_water that of each column's soil at its current deep water q_deep, otherwise the one value erf.radiation.seb_surface_heat_capacity (without the snow layer's heat capacity); -999 on water columns and building footprints, where the balance does not run
+   * - ``seb_moisture_c1``
+     - ``Radiation``
+     - ``1``
+     - ``FillMinus999WhenUnavailable``
+     - Coefficient C1 of the surface soil-water equation of the two-stream force-restore balance at each column's current surface water q_s: with erf.radiation.seb_moisture_c1_from_soil that of the column's soil (Noilhan and Planton 1989, Eq. 19; the balance integrates it over each step), otherwise 1; -999 on water columns and building footprints, where the balance does not run
+   * - ``seb_ground_evaporation_share``
+     - ``Radiation``
+     - ``1``
+     - ``FillMinus999WhenUnavailable``
+     - Bare-soil share of the latent heat in the surface layer's last two-source flux, the part C1 of erf.radiation.seb_moisture_c1_from_soil takes from the surface layer (the canopy's transpiration does not enter it): 1 without a canopy; may lie outside [0, 1] (below 0 where the soil takes up vapor while the canopy transpires, above 1 where it takes up more than the net dew); -999 on water columns and building footprints, before the level's first step (it is not part of the checkpoint), and unless both erf.radiation.seb_moisture_c1_from_soil and erf.radiation.seb_surface_layer_uses_moisture are set
+   * - ``seb_leaf_area_index``
+     - ``Radiation``
+     - ``m^2/m^2``
+     - ``FillMinus999WhenUnavailable``
+     - Leaf area index the two-stream force-restore balance takes, per column: erf.radiation.seb_leaf_area_index (with erf.radiation.seb_leaf_area_index_follows_date its table value at the level's current time, the value its next step takes) on vegetated land columns, 0 on columns without vegetation, -999 on water columns and building footprints; -999 everywhere without erf.radiation.seb_vegetation_type
    * - ``seb_sw_net``
      - ``Radiation``
      - ``W/m^2``
@@ -220,7 +275,17 @@ configuration and runtime details that cannot be inferred from metadata alone.
      - ``Radiation``
      - ``1``
      - ``FillMinus999WhenUnavailable``
-     - Mean water content of the soil column of the two-stream force-restore balance (evolves with erf.radiation.seb_deep_prognostic_enable)
+     - Mean water content of the soil column of the two-stream force-restore balance (evolves with erf.radiation.seb_deep_prognostic_enable; per column with erf.radiation.seb_init_soil_moisture_from_file)
+   * - ``seb_albedo``
+     - ``Radiation``
+     - ``1``
+     - ``FillMinus999WhenUnavailable``
+     - Shortwave albedo of the ground as the two-stream surface energy balance holds it: erf.radiation.surface_albedo_sw, or the wrfinput map with erf.radiation.seb_albedo_from_file; after the first sweep with the snow of erf.radiation.seb_snow_enable
+   * - ``seb_emissivity``
+     - ``Radiation``
+     - ``1``
+     - ``FillMinus999WhenUnavailable``
+     - Longwave emissivity of the ground as the two-stream surface energy balance holds it: erf.radiation.surface_emissivity_lw, or the wrfinput map with erf.radiation.seb_emissivity_from_file
    * - ``seb_rain_rate``
      - ``Radiation``
      - ``kg/m^2/s``
@@ -266,6 +331,86 @@ configuration and runtime details that cannot be inferred from metadata alone.
      - ``kg/m^2``
      - ``FillMinus999WhenUnavailable``
      - Snow melted on the two-stream force-restore surface since the start (the melt water goes to the soil as rain)
+   * - ``seb_snow_density``
+     - ``Radiation``
+     - ``kg/m^3``
+     - ``FillMinus999WhenUnavailable``
+     - Density of the snow on the two-stream force-restore surface (erf.radiation.seb_snow_ageing_enable); that of new snow in a column without snow, on a building footprint and on water
+   * - ``seb_snow_albedo``
+     - ``Radiation``
+     - ``1``
+     - ``FillMinus999WhenUnavailable``
+     - Albedo of the snow on the two-stream force-restore surface (erf.radiation.seb_snow_ageing_enable); that of new snow in a column without snow, on a building footprint and on water. The albedo of the column with its snow cover is seb_albedo
+   * - ``seb_soil_ice_sfc``
+     - ``Radiation``
+     - ``1``
+     - ``FillMinus999WhenUnavailable``
+     - Ice content of the surface layer of the two-stream force-restore soil, as liquid water equivalent (erf.radiation.seb_soil_freezing_enable)
+   * - ``seb_soil_ice_deep``
+     - ``Radiation``
+     - ``1``
+     - ``FillMinus999WhenUnavailable``
+     - Ice content of the layer below the surface layer of the two-stream force-restore soil, as liquid water equivalent (erf.radiation.seb_soil_freezing_enable)
+   * - ``seb_soil_freeze_sfc_total``
+     - ``Radiation``
+     - ``kg/m^2``
+     - ``FillMinus999WhenUnavailable``
+     - Water frozen in the surface layer of the two-stream force-restore soil since the start
+   * - ``seb_soil_melt_sfc_total``
+     - ``Radiation``
+     - ``kg/m^2``
+     - ``FillMinus999WhenUnavailable``
+     - Ice melted in the surface layer of the two-stream force-restore soil since the start
+   * - ``seb_soil_freeze_deep_total``
+     - ``Radiation``
+     - ``kg/m^2``
+     - ``FillMinus999WhenUnavailable``
+     - Water frozen in the layer below the surface layer of the two-stream force-restore soil since the start
+   * - ``seb_soil_melt_deep_total``
+     - ``Radiation``
+     - ``kg/m^2``
+     - ``FillMinus999WhenUnavailable``
+     - Ice melted in the layer below the surface layer of the two-stream force-restore soil since the start
+   * - ``seb_soil_factor``
+     - ``Radiation``
+     - ``1``
+     - ``FillMinus999WhenUnavailable``
+     - Soil-water factor of the two-stream surface energy balance's surface moisture, clamp((q_s - wilting point) / (field capacity - wilting point), 0, 1), as last handed to the surface layer (erf.radiation.seb_surface_layer_uses_moisture; the soil of erf.radiation.seb_soil_type, or of each column with erf.radiation.seb_soil_type_from_file)
+   * - ``seb_veg_fraction``
+     - ``Radiation``
+     - ``1``
+     - ``FillMinus999WhenUnavailable``
+     - Vegetated fraction of the two-stream surface energy balance's surface moisture: erf.radiation.seb_vegetation_fraction, 0 without erf.radiation.seb_vegetation_type and on the columns whose land use has no vegetation with erf.radiation.seb_vegetation_type_from_file
+   * - ``seb_canopy_resistance``
+     - ``Radiation``
+     - ``s/m``
+     - ``FillMinus999WhenUnavailable``
+     - Canopy resistance to transpiration of the two-stream surface energy balance without its vapor-deficit factor, as last handed to the surface layer (1e6 without vegetation)
+   * - ``seb_soil_resistance``
+     - ``Radiation``
+     - ``s/m``
+     - ``FillMinus999WhenUnavailable``
+     - Bare-soil resistance to evaporation of the two-stream surface energy balance (Noah-MP's Sakaguchi-Zeng form), as last handed to the surface layer (1e6 without erf.radiation.seb_soil_type)
+   * - ``seb_ground_rh``
+     - ``Radiation``
+     - ``1``
+     - ``FillMinus999WhenUnavailable``
+     - Relative humidity of the bare soil's pore air in the two-stream surface energy balance, as last handed to the surface layer (1 without erf.radiation.seb_soil_type)
+   * - ``seb_canopy_hs``
+     - ``Radiation``
+     - ``1/(kg/kg)``
+     - ``FillMinus999WhenUnavailable``
+     - Vapor-deficit parameter HS of the canopy resistance of the two-stream surface energy balance, as last handed to the surface layer (0 without vegetation)
+   * - ``seb_sw_down``
+     - ``Radiation``
+     - ``W/m^2``
+     - ``FillMinus999WhenUnavailable``
+     - Shortwave reaching the ground at the last RRTMGP call, which the force-restore ground holds between calls (erf.radiation_model = RRTMGP with erf.radiation.seb_enable)
+   * - ``seb_lw_down``
+     - ``Radiation``
+     - ``W/m^2``
+     - ``FillMinus999WhenUnavailable``
+     - Longwave reaching the ground at the last RRTMGP call, which the force-restore ground holds between calls (erf.radiation_model = RRTMGP with erf.radiation.seb_enable)
    * - ``sens_flux``
      - ``SurfaceFlux``
      - ``kg K m^-2 s^-1``
@@ -386,6 +531,26 @@ configuration and runtime details that cannot be inferred from metadata alone.
      - ``K m s^-1``
      - ``FillMinus999WhenUnavailable``
      - Native SHOC surface virtual potential temperature flux
+   * - ``z_inv_thetal``
+     - ``PBL``
+     - ``m``
+     - ``FillMinus999WhenUnavailable``
+     - Inversion height AGL from maximum vertical gradient of liquid-ice potential temperature
+   * - ``pblh_tke``
+     - ``PBL``
+     - ``m``
+     - ``FillMinus999WhenUnavailable``
+     - Boundary-layer height AGL where turbulent kinetic energy drops below threshold
+   * - ``cloud_top_height``
+     - ``PBL``
+     - ``m``
+     - ``FillMinus999WhenUnavailable``
+     - Highest cell-center height AGL where cloud condensate mixing ratio meets threshold
+   * - ``cloud_base_height``
+     - ``PBL``
+     - ``m``
+     - ``FillMinus999WhenUnavailable``
+     - Lowest cell-center height AGL where cloud condensate mixing ratio meets threshold
    * - ``t_sfc``
      - ``LandSurface``
      - ``K``
@@ -589,11 +754,17 @@ The selection contract and the value written after selection are separate:
    * - ``OLR``
      - Selectable: fixed request name.
      - Value: radiation output; ``-999`` when the radiation source is absent.
-   * - ``topographic_shadow``, ``terrain_direct_factor``, ``terrain_incidence``, ``unshaded_sw_flux_dn``, ``terrain_sw_flux_dn``
-     - Selectable: when either ``erf.topo_shading`` or ``erf.slope_rad`` is enabled.
-     - Value: diagnostics of the RRTMGP terrain correction, held between radiation
-       updates. ``-999`` before the first radiation update. See
+   * - ``topographic_shadow``, ``terrain_direct_factor``, ``surface_direct_factor``, ``terrain_incidence``, ``unshaded_sw_flux_dn``, ``terrain_sw_flux_dn``, ``surface_sw_flux_dn``
+     - Selectable: when a terrain, slope, or building correction is enabled.
+     - Value: diagnostics of the RRTMGP or TwoStream surface-radiation correction. RRTMGP
+       holds them between radiation updates; TwoStream updates forcing every sweep and its
+       ray-traced masks at ``erf.shading_update_interval``. ``-999`` before the first
+       radiation update. See
        :ref:`sec:Plotfile2DTopographicRadiation`.
+   * - ``building_shadow``, ``building_direct_factor``, ``building_sw_flux_dn``
+     - Selectable: with ``erf.if_building_shading = true``.
+     - Value: building-only diagnostics of the RRTMGP or TwoStream surface-radiation
+       correction. ``-999`` before the first radiation update.
    * - ``seb_t_sfc``, ``seb_q_sfc``
      - Selectable: fixed request names.
      - Value: the two-stream simplified surface energy balance's own prognostic surface
@@ -611,6 +782,75 @@ The selection contract and the value written after selection are separate:
        equal ``sensible_heat_flux`` and ``latent_heat_flux`` wherever no land-surface
        model supplies them. ``-999`` unless the two-stream solver is running with
        ``erf.radiation.seb_enable = true``.
+   * - ``seb_ground_heat_flux``
+     - Selectable: fixed request name.
+     - Value: the heat the surface energy balance passed to the ground at its last
+       update, positive into the ground:
+       :math:`G + C_s (2\pi/\tau)(T_s - T_{\text{deep}})`. The second term is the heat
+       the force-restore update conducted from the surface layer into the deep soil, with
+       the :math:`T_s` and :math:`T_{\text{deep}}` that update started from (those of the
+       plotfile one step earlier), ``seb_surface_heat_capacity`` and
+       ``seb_restore_timescale_s``. With ``erf.radiation.seb_heat_capacity_from_soil_water``,
+       :math:`C_s` is the column's, the ``seb_surface_heat_capacity`` field of the plotfile
+       one step earlier. With ``erf.radiation.seb_snow_ageing_enable``,
+       :math:`C_s` is here the heat capacity of the surface with its snow. :math:`G` is the ground heat flux term of the balance
+       (``seb_grdflx_default``, 0 by default, or a land-surface model's ``grdflx``). The
+       second term is zero where no update ran: without
+       ``erf.radiation.seb_prognostic_enable``, before a level's first update (the first
+       plotfile of a run, of a restart and of a new level), on a water column of the land
+       mask, under a building footprint, and where a land-surface model owns the surface
+       temperature. It is the flux out of the bottom of the surface layer, not the flux
+       through the surface: that one is ``seb_sw_net + seb_lw_net - seb_hfx - seb_lh``,
+       and the two differ by the heat the surface layer stores (and, under snow, by the
+       heat of the melt and of the sublimation). The Bowen ratio is ``seb_hfx`` over
+       ``seb_lh``. ``-999`` unless the surface energy balance is on
+       (``erf.radiation.seb_enable = true``).
+   * - ``seb_surface_heat_capacity``
+     - Selectable: fixed request name.
+     - Value: the surface heat capacity :math:`C_s` [J m\ :sup:`-2` K\ :sup:`-1`] the
+       force-restore balance takes in its next step, per column. With
+       ``erf.radiation.seb_heat_capacity_from_soil_water``, that of each column's soil at
+       its current deep water :math:`q_{\text{deep}}` (see
+       :ref:`heat capacity from the soil water <sec:TwoStreamHeatCapacityFromSoilWater>`).
+       Otherwise the one value of the input
+       ``erf.radiation.seb_surface_heat_capacity`` (or its start-up value from
+       ``seb_soil_type``). Either way, ``-999`` on water columns of the land mask and
+       under building footprints, where the balance does not run. The snow layer's heat capacity is not included.
+       ``-999`` without ``erf.radiation.seb_prognostic_enable``. Where a land-surface
+       model owns the surface temperature the balance does not run and the value is not
+       used.
+   * - ``seb_moisture_c1``
+     - Selectable: fixed request name.
+     - Value: :math:`C_1` of the force-restore surface soil water [1] at each column's
+       current surface water :math:`q_s`. With ``erf.radiation.seb_moisture_c1_from_soil``,
+       Noilhan and Planton (1989) Eq. 19 of the column's soil, which the balance integrates
+       over each step (see :ref:`C1 from the soil and its water <sec:TwoStreamMoistureC1>`);
+       1 on a land column whose map category has no texture in their Table 2. Otherwise 1.
+       Either way, ``-999`` on water columns of the land mask and under building
+       footprints, where the balance does not run, and without
+       ``erf.radiation.seb_prognostic_enable``.
+   * - ``seb_ground_evaporation_share``
+     - Selectable: fixed request name.
+     - Value: the bare-soil share :math:`s` [1] of the latent heat in the surface layer's
+       last two-source flux, the part :math:`C_1` takes from the surface layer; the canopy's
+       transpiration does not enter it (see :ref:`C1 from the soil and its water
+       <sec:TwoStreamMoistureC1>`). ``1`` without a canopy; below 0 where the soil takes up
+       vapor while the canopy transpires, above 1 where it takes up more than the net dew.
+       ``-999`` on water columns of the land mask, under building footprints, before the
+       level's first step (it is not part of the checkpoint), and unless both
+       ``erf.radiation.seb_moisture_c1_from_soil`` and
+       ``erf.radiation.seb_surface_layer_uses_moisture`` are set.
+   * - ``seb_leaf_area_index``
+     - Selectable: fixed request name.
+     - Value: the leaf area index [m\ :sup:`2` m\ :sup:`-2`] of the force-restore balance's
+       canopy that its next step takes, per column: ``erf.radiation.seb_leaf_area_index``,
+       or the land-use category's table value at ``start_datetime``; with
+       ``erf.radiation.seb_leaf_area_index_follows_date`` the table value at the level's
+       current model date (see
+       :ref:`leaf area index at the model date <sec:TwoStreamLeafAreaDate>`). ``0`` on a
+       land column of a land-use map category without vegetation. ``-999`` on water
+       columns of the land mask, under building footprints, and without
+       ``erf.radiation.seb_vegetation_type`` or ``erf.radiation.seb_prognostic_enable``.
    * - ``sens_flux``, ``laten_flux``
      - Selectable: fixed request names.
      - Value: legacy conservative surface flux outputs.
@@ -636,7 +876,7 @@ The selection contract and the value written after selection are separate:
      - Value: native SHOC diagnostics; ``-999`` when absent.
    * - ``precip_total_accum``, ``precip_frozen_accum``
      - Selectable: the active moisture scheme has any rain, snow, or graupel mass component.
-     - Value: normalized liquid-water-equivalent accumulations; ``precip_frozen_accum`` is defined zero in a rain-only scheme.
+     - Value: normalized liquid-water-equivalent accumulations; ``precip_frozen_accum`` is defined zero in a rain-only scheme. For WSM6 and WDM6, ``precip_frozen_accum`` is the total less the rain, so it includes the cloud ice that reached the surface; otherwise it is snow plus graupel plus hail.
    * - ``precip_rain_accum``
      - Selectable: the active moisture scheme has a rain mass component.
      - Value: normalized rain accumulation, or the derived rain value when a runtime total source is used without a direct rain source.
@@ -667,15 +907,24 @@ The selection contract and the value written after selection are separate:
    * - ``near_surface_diagnostic_source``
      - Selectable: a Noah-MP or SurfaceLayer pathway exists, including a dry source-only request.
      - Value: categorical code ``0`` through ``6``; its ``AlwaysAvailable`` metadata policy records ``missing_value: null``.
+   * - ``z_inv_thetal``
+     - Selectable: fixed request name; requires grids at the written level to span the vertical domain.
+     - Value: midpoint height AGL [m] of the steepest ``d(theta_l)/dz`` within ``[inv_min_z, inv_max_z]``, or ``-999`` when no pair exceeds ``inv_min_grad`` or any cell in the column has invalid state.
+   * - ``pblh_tke``
+     - Selectable: at least one level uses a TKE closure (Deardorff LES, k-equation RANS, MYJ, MYNN2.5, MYNN-EDMF, or SHOC); requires grids to span ``z``.
+     - Value: top-down interpolated height AGL [m] where TKE crosses ``tke_threshold`` below ``tke_max_z``, or ``-999`` when TKE stays below threshold or any cell in the column is invalid.
+   * - ``cloud_top_height``, ``cloud_base_height``
+     - Selectable: the active moisture model carries cloud liquid (``qc``) or cloud ice (``qi``); requires grids to span ``z``.
+     - Value: highest/lowest cell-center height AGL [m] where ``qc + qi >= cloud_q_threshold``, or ``-999`` for clear-sky or invalid columns.
 
 .. _sec:Plotfile2DTopographicRadiation:
 
 Topographic shading diagnostics
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-With RRTMGP on static fitted terrain, enabling ``erf.topo_shading`` or
-``erf.slope_rad`` produces five diagnostics of the surface shortwave correction.
-Both options default to false; see :ref:`inputs-topographic-radiation` for
+With RRTMGP or TwoStream, the enabled terrain, slope, and immersed-building
+options produce separate and combined diagnostics of the surface shortwave
+correction. All options default to false; see :ref:`inputs-topographic-radiation` for
 configuration and :ref:`sec:TopographicRadiation` for the equations.
 
 ``topographic_shadow`` is 1 where intervening terrain blocks direct sunlight
@@ -684,27 +933,44 @@ correction is enabled. A slope facing away from the sun can have zero direct
 flux without a cast shadow, so the mask alone does not describe all slope
 effects.
 
-``terrain_direct_factor`` multiplies the horizontal direct shortwave flux.
-It is 0 in a cast shadow and can exceed 1 on a sun-facing slope.
+With height-map immersed buildings, ``building_heights`` is the resolved height
+above the local ground in meters and is available independently of radiation.
+Enabling ``erf.if_building_shading`` adds ``building_shadow``, which is 1 where
+an intervening building blocks direct sunlight. It can also be 1 on an
+immersed-building footprint, where neighboring cells of the same building
+block the ground-level ray. Such a column has ``landmask = 2`` and does not
+contribute land-surface fluxes. Terrain and building shadows are combined once
+before their direct shortwave correction reaches the land model.
+
+``terrain_direct_factor`` multiplies the horizontal direct shortwave flux after
+terrain shadow and slope correction only. It is 0 in a terrain shadow and can
+exceed 1 on a sun-facing slope. ``building_direct_factor`` is 0 in a building
+shadow and 1 otherwise. ``surface_direct_factor`` is their product and is the
+factor delivered to the land model, so either kind of cast shadow removes the
+direct beam once.
 ``terrain_incidence`` is the nonnegative cosine of the angle between the sun
-direction and the terrain normal. If RRTMGP's interval-averaged zenith cosine
-is at or below ``1.e-4``, the mask is 0 and the direct factor is 1. If the
-midpoint sun is at or below the same cutoff while the averaged cosine is above
-it, incidence is 0 and the direct factor is 0; the mask is 1 when shading is
-enabled and 0 when only slope correction is enabled. Thus mask 0 alone does
-not imply daytime illumination.
+direction and the terrain normal. If the radiation solver's zenith cosine is
+at or below ``1.e-4``, the mask is 0 and the direct factor is 1. If the ray
+sun is at or below the same cutoff while that cosine is above it, incidence is
+0 and the direct factor is 0; the mask is 1 when shading is enabled and 0 when
+only slope correction is enabled. Thus mask 0 alone does not imply daytime
+illumination.
 
-``unshaded_sw_flux_dn`` and ``terrain_sw_flux_dn`` are the total downwelling
-shortwave fluxes before and after correction, respectively. They include the
-unchanged diffuse component, so corrected shortwave need not vanish in shadow.
-Where Noah-MP receives this forcing, its ``sw_flux_dn`` corresponds to the
-corrected flux.
+``unshaded_sw_flux_dn`` is the total downwelling shortwave before correction.
+``terrain_sw_flux_dn`` and ``building_sw_flux_dn`` apply only their respective
+correction. ``surface_sw_flux_dn`` applies both and is the total delivered to
+the land model. All retain the unchanged diffuse component, so a corrected
+shortwave flux need not vanish in shadow. Where Noah-MP receives this forcing,
+its ``sw_flux_dn`` corresponds to ``surface_sw_flux_dn``.
 
-These fields update with radiation at ``erf.rad_freq_in_steps`` and remain
-fixed between radiation updates. More frequent plotfiles do not cause more
-frequent shadow calculations. Before the first radiation update, all five
-diagnostics use the missing value ``-999``. They are selectable only when
-``erf.topo_shading`` or ``erf.slope_rad`` is enabled.
+With RRTMGP, these fields update at ``erf.rad_freq_in_steps`` and remain fixed
+between radiation updates. With TwoStream, forcing and slope diagnostics update
+every sweep, while shadow masks update at ``erf.shading_update_interval``.
+More frequent plotfiles do not cause more frequent shadow calculations. Before
+the first radiation update, diagnostics use the missing value ``-999``. The
+terrain and final-surface diagnostics are selectable when a terrain, slope, or
+building correction is enabled; the building-only diagnostics are selectable
+only with ``erf.if_building_shading``.
 
 To visualize the mask and its effect, add these outputs to a case with terrain
 correction enabled:
@@ -713,7 +979,7 @@ correction enabled:
 
    erf.plot2d_file_1 = plt2d
    erf.plot2d_int_1 = 1
-   erf.plot2d_vars_1 = z_surf topographic_shadow terrain_direct_factor terrain_incidence unshaded_sw_flux_dn terrain_sw_flux_dn
+   erf.plot2d_vars_1 = z_surf topographic_shadow building_shadow terrain_direct_factor building_direct_factor surface_direct_factor terrain_incidence unshaded_sw_flux_dn terrain_sw_flux_dn building_sw_flux_dn surface_sw_flux_dn
 
 In ParaView or VisIt, color by ``topographic_shadow`` and overlay ``z_surf``
 contours to locate shadows relative to ridges and valleys. Compare the two
@@ -913,14 +1179,19 @@ hold that one species, as their 3D counterparts ``rain_accum``, ``snow_accum``
 and ``graupel_accum`` do. For ``Morrison``, ``WSM6`` and ``WDM6``,
 ``precip_total_accum`` is the scheme's precipitation total, the 3D
 ``precip_accum``, which also counts the cloud ice (and, for ``Morrison``, the
-cloud water) that fell, so it can exceed the rain plus ``precip_frozen_accum``.
+cloud water) that fell. For ``WSM6`` and ``WDM6`` that cloud ice is in
+``precip_frozen_accum``, so the total is the rain plus ``precip_frozen_accum``.
+For ``Morrison`` the total can exceed the rain plus ``precip_frozen_accum``.
 For the other schemes it is the rain plus the frozen species; for ``SAM`` that
 leaves out the cloud ice that the 3D ``precip_accum`` counts.
 
 ``precip_total_accum`` is the normalized native total when one exists, or the
 sum of normalized rain and frozen accumulations otherwise.
 ``precip_frozen_accum`` is the sum of normalized snow, graupel, and hail
-accumulations. Species absent from the active runtime source contribute zero to
+accumulations, except for ``WSM6`` and ``WDM6``, where it is the normalized
+total less the normalized rain. Being a difference, it can then be slightly
+negative from round-off (about one unit in the last place of the total, so
+around 1e-6 kg/m^2 at 10 mm in a single-precision build). Species absent from the active runtime source contribute zero to
 derived totals. ``precip_hail_accum`` is a fixed descriptor reserved for a
 future scheme that exposes a distinct hail accumulator.
 
@@ -1212,6 +1483,47 @@ References
   concentration in warm clouds: A review of the current state of knowledge and
   perspectives <https://doi.org/10.1029/2017RG000593>`_. *Reviews of
   Geophysics*, 56, 409–453.
+
+.. _sec:Plotfile2DCloudyPBL:
+
+Cloudy boundary-layer height diagnostics
+----------------------------------------
+
+``z_inv_thetal``, ``pblh_tke``, ``cloud_top_height``, and ``cloud_base_height``
+are output-only 2D column height diagnostics reported in meters above local
+ground (AGL) with ``-999`` written when absent, clear-sky, or invalid. They
+complement bulk Richardson-number PBL height (``pblh``) in decoupled and
+cumulus-topped marine boundary layers.
+
+* ``z_inv_thetal`` computes conserved liquid-ice potential temperature
+  :math:`\theta_l = \theta - (L_v q_c + L_s q_i)/(c_{p,d}\Pi)` at each cell
+  center and returns the midpoint height AGL of the adjacent pair
+  :math:`(k, k+1)` maximizing :math:`\Delta\theta_l/\Delta z` within
+  ``[inv_min_z, inv_max_z]`` above ``inv_min_grad``.
+* ``pblh_tke`` scans downward from ``tke_max_z`` for the highest cell with
+  :math:`\mathrm{TKE} \ge \mathrm{tke\_threshold}` and linearly interpolates
+  the crossing between :math:`k` and :math:`k+1`. It is selectable only when
+  at least one level activates a TKE closure (Deardorff LES, k-equation RANS,
+  MYJ, MYNN2.5, MYNN-EDMF, or SHOC); on any level without active TKE it writes
+  ``-999``.
+* ``cloud_base_height`` and ``cloud_top_height`` return the lowest and highest
+  cell-center heights AGL where cloud condensate mixing ratio
+  :math:`q_c + q_i \ge \mathrm{cloud\_q\_threshold}` (selectable when the
+  active moisture model carries ``qc`` or ``qi``).
+
+Each diagnostic validates finite, positive density and finite required inputs
+across the entire column ``[klo, khi]``; a single non-finite or invalid cell
+anywhere in a column (even outside ``[inv_min_z, inv_max_z]`` or above
+``tke_max_z``) blanks the affected diagnostic (and invalid density blanks all
+four) to ``-999``.
+
+All six thresholds are configurable under ``erf.plot2d.cloudy_pbl.*``
+(``inv_min_z`` default ``50.0`` m, ``inv_max_z`` default ``5000.0`` m,
+``inv_min_grad`` default ``0.0`` K m\ :sup:`-1`, ``tke_threshold`` default
+``0.05`` m\ :sup:`2` s\ :sup:`-2`, ``tke_max_z`` default ``5000.0`` m,
+``cloud_q_threshold`` default ``1.0e-5`` kg kg\ :sup:`-1`). Like sampled-level
+outputs, these diagnostics require grids at the written level to span the
+vertical domain in a single box.
 
 .. _sec:Plotfile2DSourceCodes:
 

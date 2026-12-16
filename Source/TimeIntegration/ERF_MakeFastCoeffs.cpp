@@ -3,6 +3,7 @@
 
 #include <ERF_TI_fast_headers.H>
 #include <ERF_TerrainMetrics.H>
+#include <ERF_BetaSStabilityLimit.H>
 
 using namespace amrex;
 
@@ -28,8 +29,16 @@ using namespace amrex;
  * @param[in]  beta_s        Coefficient which determines how implicit vs explicit the solve is
  * @param[in]  z_phys_cc     Height coordinate at cell centers (null without terrain)
  * @param[in]  z_phys_nd     Height coordinate at nodes (null without terrain)
+ * @param[in]  use_zcc_kface_metric If true (and z_phys_cc is given), the face metric of the vertical
+ *                                  pressure gradient is the distance between the cell centers, as in
+ *                                  the slow vertical pressure gradient and the hydrostatic base state.
+ *                                  Otherwise (the moving mesh, whose z_phys_cc is not that of the end of
+ *                                  the sub-step) it is the average of detJ_cc on the two sides of the face,
+ *                                  or dz on a ConstantDz mesh (SolverChoice::zcc_vertical_metric)
  * @param[in]  use_variable_beta_s If true, beta_s on each w-face is set from the terrain slope and
  *                                 the vertical acoustic Courant number there in place of beta_s
+ * @param[in]  lambda        Target maximum acoustic amplification factor per substep of the
+ *                           variable beta_s (erf.beta_s_lambda)
  * @param[in]  phys_bc_type  Physical boundary condition types
  */
 
@@ -47,7 +56,9 @@ void make_fast_coeffs (int /*level*/,
                        Real beta_s,
                        const MultiFab* z_phys_cc,
                        const MultiFab* z_phys_nd,
+                       bool use_zcc_kface_metric,
                        bool use_variable_beta_s,
+                       Real lambda,
                        amrex::GpuArray<ERF_BC, AMREX_SPACEDIM*2> &phys_bc_type)
 {
     BL_PROFILE_VAR("make_fast_coeffs()",make_fast_coeffs);
@@ -67,6 +78,7 @@ void make_fast_coeffs (int /*level*/,
     MultiFab  beta_s_mf(fast_coeffs, amrex::make_alias, 5, 1);
 
     const bool has_z_nd = (z_phys_nd != nullptr);
+    const bool l_zcc_kface = use_zcc_kface_metric && (z_phys_cc != nullptr);
 
 
     // *************************************************************************
@@ -116,22 +128,18 @@ void make_fast_coeffs (int /*level*/,
         ParallelFor(tbz, [=] AMREX_GPU_DEVICE (int i, int j, int k)
         {
             if (use_variable_beta_s) {
-                // Terrain slopes
+                // Terrain slope
                 const Real h_xi   = (has_z_nd) ? Compute_h_xi_AtKface (i, j, k, dxInv, z_nd) : zero;
                 const Real h_eta  = (has_z_nd) ? Compute_h_eta_AtKface(i, j, k, dxInv, z_nd) : zero;
-
-                // Limit the terrain slope so that the eigenvalue for
-                // the flat-terrain (sigma2 = 0) is \lambda ~= 0.99.
-                // Since the applification factor is applied each
-                // substep, the damping is \propto \lambda^{n_sub}.
-                const Real sigma2 = amrex::max(h_xi*h_xi + h_eta*h_eta, Real(0.021));
+                const Real sigma2 = h_xi*h_xi + h_eta*h_eta;
+                const Real sigma2_min = amrex::max(sigma2, Real(1.0e-4)); // Avoid divide by 0 with zcrit
 
                 // Small Z scaling regime
                 // NOTE: The stability limit for beta, in the small Z regime, is utilized
                 //       to compute beta_2 when evaluating z_crit
                 const Real b_tmp  = sigma2 / (two + sigma2);
                 const Real zcrit  = two * std::sqrt(one + sigma2)
-                                  / (sigma2 * myhalf * (one + b_tmp));
+                                  / (sigma2_min * myhalf * (one + b_tmp));
 
                 // Compute actual Z value
                 const Real r_kf   = myhalf * ( stage_cons(i, j, k  , Rho_comp     )
@@ -147,8 +155,13 @@ void make_fast_coeffs (int /*level*/,
                 const Real zval   = two * cs * static_cast<Real>(dtau) / dz_kf;
 
                 // Blend the two regimes
-                const Real beta_lo = b_tmp;
-                const Real beta_hi = amrex::min(sigma2, Real(1.0));
+                const Real a       = one - lambda*lambda;
+                const Real b       = -two * (one + lambda*lambda + sigma2);
+                const Real c       = one - lambda*lambda + two*sigma2;
+                // Smaller root of a*beta^2 + b*beta + c = 0, written so it doesn't cancel
+                // (and stays finite) as a = 1 - lambda^2 -> 0
+                const Real beta_lo = two*c / (-b + std::sqrt(b*b - four*a*c));
+                const Real beta_hi = BetaSHighCourantLimit(sigma2, lambda);
                 const Real alpha   = myhalf;   // start of ramp as a fraction of zcrit
                 const Real s       = amrex::Clamp((zval - alpha*zcrit) / ((one - alpha)*zcrit), Real(0.0), Real(1.0));
                 const Real w       = s*s*(three - two*s);
@@ -180,7 +193,13 @@ void make_fast_coeffs (int /*level*/,
             {
                 Real pi_c =  myhalf * (pi_stage_ca(i,j,k-1) + pi_stage_ca(i,j,k));
 
-                Real     detJ_on_kface = myhalf * (detJ(i,j,k) + detJ(i,j,k-1));
+                // The face metric of the vertical pressure gradient: the distance between the cell
+                //    centers (in units of dz), which is what the slow vertical pressure gradient and the
+                //    hydrostatic base state use.  On a single level this is the average of detJ on the
+                //    two sides of the face, but not on a coarse level over terrain, whose detJ is
+                //    averaged from the finest mesh
+                Real     detJ_on_kface = (l_zcc_kface) ? (z_cc(i,j,k) - z_cc(i,j,k-1)) * dzi
+                                                       : myhalf * (detJ(i,j,k) + detJ(i,j,k-1));
                 Real inv_detJ_on_kface = one / detJ_on_kface;
 
                 Real qv_p = (l_use_moisture) ? prim(i,j,k  ,PrimQ1_comp) : zero;
@@ -240,18 +259,23 @@ void make_fast_coeffs (int /*level*/,
             {
                 Real pi_c =  myhalf * (pi_stage_ca(i,j,k-1) + pi_stage_ca(i,j,k));
 
+                // The face metric of the vertical pressure gradient: dz, or where the base state
+                //    is nested the distance between the cell centers (in units of dz), as the slow
+                //    vertical pressure gradient uses
+                Real inv_h_kface = (l_zcc_kface) ? one / ((z_cc(i,j,k) - z_cc(i,j,k-1)) * dzi) : one;
+
                 Real qv_p = (l_use_moisture) ? prim(i,j,k  ,PrimQ1_comp) : zero;
                 Real qv_q = (l_use_moisture) ? prim(i,j,k-1,PrimQ1_comp) : zero;
 
                 Real Thm_hi = stage_cons(i,j,k  ,RhoTheta_comp) * (one + RvoRd*qv_p);
                 Real Thm_lo = stage_cons(i,j,k-1,RhoTheta_comp) * (one + RvoRd*qv_q);
-                Real Thm_grad = dzi * ( Thm_hi - Thm_lo );
+                Real Thm_grad = dzi * inv_h_kface * ( Thm_hi - Thm_lo );
 
-                Real coeff_P = -Gamma * R_d * dzi * pi_c * (one + RvoRd*qv_p)
+                Real coeff_P = -Gamma * R_d * dzi * inv_h_kface * pi_c * (one + RvoRd*qv_p)
                              -  Gamma * R_d * R_d * Thm_grad * myhalf * pi_stage_ca(i,j,k  ) /
                              (  c_v * stage_cons(i,j,k  ,RhoTheta_comp) );
 
-                Real coeff_Q =  Gamma * R_d * dzi * pi_c * (one + RvoRd*qv_q)
+                Real coeff_Q =  Gamma * R_d * dzi * inv_h_kface * pi_c * (one + RvoRd*qv_q)
                              -  Gamma * R_d * R_d * Thm_grad * myhalf * pi_stage_ca(i,j,k-1) /
                              (  c_v * stage_cons(i,j,k-1,RhoTheta_comp) );
 
