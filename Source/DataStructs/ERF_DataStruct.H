@@ -2176,6 +2176,16 @@ struct SolverChoice {
                 radChoice.rad_cons_lat, radChoice.rad_cons_lon, 1);
         }
         if (topographicChoice.active()) {
+            // The force-restore ground (topo_shades_seb_ground()) takes its buildings' shadow
+            // from erf.ibseb.two_stream_buildings under TwoStream; the height-map shadow would
+            // take the same beam a second time. Under RRTMGP building shadows on that ground are
+            // not supported.
+            AMREX_ALWAYS_ASSERT_WITH_MESSAGE(!topographicChoice.if_building_shading ||
+                !topo_shades_seb_ground(),
+                "erf.if_building_shading = true cannot be used with the force-restore ground "
+                "(erf.radiation.seb_*): with TwoStream, buildings shade that ground through "
+                "erf.ibseb.two_stream_buildings; with RRTMGP, building shadows on that ground "
+                "are not supported");
             AMREX_ALWAYS_ASSERT_WITH_MESSAGE(
                 (!topographicChoice.topo_shading && !topographicChoice.slope_rad) ||
                 terrain_type == TerrainType::StaticFittedMesh,
@@ -2193,9 +2203,11 @@ struct SolverChoice {
             AMREX_ALWAYS_ASSERT_WITH_MESSAGE(rad_type == RadiationType::RRTMGP ||
                 rad_type == RadiationType::TwoStream,
                 "Terrain and immersed-building shading require erf.radiation_model = RRTMGP or TwoStream");
-            AMREX_ALWAYS_ASSERT_WITH_MESSAGE(rad_type != RadiationType::TwoStream || rad_feeds_lsm(),
+            AMREX_ALWAYS_ASSERT_WITH_MESSAGE(rad_type != RadiationType::TwoStream || rad_feeds_lsm() ||
+                topo_shades_seb_ground(),
                 "TwoStream terrain, building, and slope shading require "
-                "erf.land_surface_model = SLM or NOAHMP");
+                "erf.land_surface_model = SLM or NOAHMP, or the force-restore ground "
+                "(erf.radiation.seb_enable)");
         }
 
         // Noah-MP integrates on the downwelling shortwave, downwelling longwave and solar
@@ -2504,9 +2516,42 @@ struct SolverChoice {
         windfarm_type = WindFarmType::None; // Default
         pp.query_enum_case_insensitive("windfarm_type",windfarm_type);
 
+#ifndef ERF_USE_WINDFARM
+        // Without windfarm support, any windfarm input is an error. This is checked here,
+        // before the other windfarm checks, so that the reason for the failure is clear.
+        // (erf.windfarm_type = None is allowed, since it is the default.)
+        {
+            const char* windfarm_keys[] = {"windfarm_loc_type", "windfarm_loc_table",
+                                           "windfarm_spec_table", "windfarm_blade_table",
+                                           "windfarm_airfoil_tables", "windfarm_spec_table_extra",
+                                           "sampling_distance_by_D", "turb_disk_angle_from_x",
+                                           "windfarm_x_shift", "windfarm_y_shift"};
+            std::string windfarm_key_found;
+            if (windfarm_type != WindFarmType::None) {
+                windfarm_key_found = "windfarm_type";
+            } else {
+                for (const char* key : windfarm_keys) {
+                    if (pp.contains(key)) {
+                        windfarm_key_found = key;
+                        break;
+                    }
+                }
+            }
+            if (!windfarm_key_found.empty()) {
+                amrex::Error("erf." + windfarm_key_found + " is set in the inputs, but ERF was not "
+                             "built with windfarm support. Rebuild with USE_WINDFARM=TRUE (gmake) or "
+                             "-DERF_ENABLE_WINDFARM=ON (cmake).");
+            }
+        }
+#endif
+
         windfarm_loc_type = WindFarmLocType::None;
         pp.query_enum_case_insensitive("windfarm_loc_type",windfarm_loc_type);
 
+#ifdef ERF_USE_WINDFARM
+        // These are read only with windfarm support. queryAdd writes the default of a
+        // key that is not set back into the ParmParse table, and without windfarm support
+        // the check above would then find that key on the next call of this function.
         pp.queryAdd("windfarm_loc_table",  windfarm_loc_table);
         pp.queryAdd("windfarm_spec_table", windfarm_spec_table);
         pp.queryAdd("windfarm_blade_table", windfarm_blade_table);
@@ -2522,6 +2567,7 @@ struct SolverChoice {
 
         pp.queryAdd("windfarm_x_shift",windfarm_x_shift);
         pp.queryAdd("windfarm_y_shift",windfarm_y_shift);
+#endif
         // Test if time averaged data is to be output
         pp.queryAdd("time_avg_vel",time_avg_vel);
 
@@ -2832,13 +2878,13 @@ struct SolverChoice {
                          + " needs erf.windfarm_loc_type, either lat_lon or x_y, with the turbine locations"
                          " in erf.windfarm_loc_table and their specifications in erf.windfarm_spec_table.");
         }
-#endif
         if (windfarm_loc_type == WindFarmLocType::lat_lon and (windfarm_x_shift < zero or windfarm_y_shift < zero)) {
             amrex::Error("You are using windfarms with latitude-logitude option to position the turbines."
                          " For this you should provide the inputs erf.windfarm_x_shift and"
                          " erf.windfarm_y_shift which are the values by which the bounding box of the"
                          " windfarm is shifted from the x and the y axes.");
         }
+#endif
 
 
         if ( (const_massflux_u != 0) && !(geom_vect[0].isPeriodic(0)) ) {
@@ -3908,6 +3954,18 @@ struct SolverChoice {
      *  (RRTMGP, Simple); the two-stream model has its own class. */
     [[nodiscard]] bool rad_uses_interface () const {
         return (rad_type == RadiationType::RRTMGP) || (rad_type == RadiationType::Simple);
+    }
+
+    /**
+     * The topographic correction (erf.topo_shading, erf.slope_rad) shades the force-restore
+     * ground (erf.radiation.seb_*) rather than a land-surface model's forcing: the ground is
+     * on and no land-surface model takes the radiation. With SLM or Noah-MP the land model gets
+     * the corrected forcing (rad_feeds_lsm()); a force-restore ground beside it on the
+     * two-stream sweep's shortwave (seb_use_radiation_fluxes) is not corrected.
+     */
+    [[nodiscard]] bool topo_shades_seb_ground () const {
+        return topographicChoice.active() && lsm_type == LandSurfaceType::None &&
+               radChoice.seb_radiation_selected() && radChoice.seb_enable;
     }
 
     /** @brief True when the radiation model's outputs feed the land model
